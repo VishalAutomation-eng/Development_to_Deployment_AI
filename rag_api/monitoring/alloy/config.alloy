@@ -1,0 +1,63 @@
+// Grafana Alloy: log collector (Promtail ka replacement).
+// Docker se containers dhoondho -> sirf apne stacks rakho -> logs padho -> labels lagao -> Loki ko bhejo.
+
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+// Step 1: FILTER. Sirf apne stacks (rag, ci, monitoring) ke containers.
+// Machine ke baaki projects ke logs padhne hi nahi (privacy + RAM/disk bachao).
+discovery.relabel "ours" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    regex         = "rag|ci|monitoring"
+    action        = "keep"
+  }
+}
+
+// Step 2: LABELS. Docker ke metadata se saaf labels. Grafana mein inhi se filter karoge:
+//   {project="rag", service="api"}
+discovery.relabel "labels" {
+  targets = []
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "project"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+}
+
+loki.source.docker "containers" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.relabel.ours.output
+  relabel_rules = discovery.relabel.labels.rules
+  forward_to    = [loki.process.levels.receiver]
+}
+
+// Step 3: Log line se level (INFO/WARNING/ERROR) nikaal ke label banao: Grafana mein "sirf errors" filter
+loki.process "levels" {
+  stage.regex {
+    // app: "2026-12-03 06:43:11,123 INFO rag.api: ..."   uvicorn: "INFO:     Started server"
+    expression = "(?:^|\\s)(?P<level>DEBUG|INFO|WARNING|ERROR|CRITICAL)[:\\s]"
+  }
+  stage.labels {
+    values = { level = "" }
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

@@ -21,6 +21,7 @@ queue khoye to bhi recovery DB se ho jaati hai. Production: Redis/SQS + Celery/A
 """
 import asyncio
 import logging
+import time
 from pathlib import Path
 
 from .config import get_settings
@@ -28,6 +29,7 @@ from .db import Database
 from .embeddings import get_embedder
 from .ingestion.chunker import chunk_pages
 from .ingestion.parser import parse_pdf
+from .metrics import INGESTED_CHUNKS, INGESTION_DURATION, INGESTION_JOBS
 from .schemas import JobStatus
 from .vectorstore import get_vectorstore
 
@@ -49,6 +51,8 @@ async def run_ingestion(document_id: str, db: Database) -> None:
         return
     ws = doc["workspace_id"]
     vs = get_vectorstore()
+
+    started = time.perf_counter()
 
     def step(**changes) -> None:
         if db.get_document(document_id) is None:
@@ -75,12 +79,16 @@ async def run_ingestion(document_id: str, db: Database) -> None:
             filename=doc["filename"], chunks=chunks, vectors=vectors,
         )
         step(status=JobStatus.completed.value, stage="done")
+        INGESTION_JOBS.labels("completed").inc()
+        INGESTION_DURATION.observe(time.perf_counter() - started)
+        INGESTED_CHUNKS.inc(len(chunks))
         log.info("ingested %s (%d chunks) ws=%s", doc["filename"], len(chunks), ws)
     except DocumentDeleted:
         log.info("document %s deleted during ingestion; cleaning up", document_id)
         await asyncio.to_thread(vs.delete_document, workspace_id=ws, document_id=document_id)
     except Exception as e:  # job fail ho, worker nahi marna chahiye
         log.exception("ingestion failed for %s", document_id)
+        INGESTION_JOBS.labels("failed").inc()
         if db.get_document(document_id) is not None:
             db.update_document(document_id, status=JobStatus.failed.value,
                                error=f"{type(e).__name__}: {e}")

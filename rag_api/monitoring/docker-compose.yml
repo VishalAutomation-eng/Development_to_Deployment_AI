@@ -1,0 +1,148 @@
+# Monitoring stack: metrics + logs + dashboards + alerts
+#   cd rag_api/monitoring && docker compose up -d
+#
+#   Grafana       http://localhost:3000   (admin / monitoring/.env)   <- yahin sab dekhna hai
+#   Prometheus    http://localhost:9090   (metrics + alerts ki status)
+#   Alertmanager  http://localhost:9093   (fire hue alerts)
+#   Alloy         http://localhost:12345  (log collector ka debug UI)
+#
+# Flow:
+#   METRICS: rag-api /metrics, cAdvisor (containers), Node Exporter (machine) --(har 15s)--> Prometheus
+#            Prometheus --(rules)--> Alertmanager
+#   LOGS:    Docker containers --> Alloy --> Loki
+#   Grafana dono (Prometheus + Loki) ko padh ke dashboards dikhata hai.
+#
+# NOTE: app stack (rag) pehle chal raha hona chahiye: Prometheus uske network "rag_default" se judta hai.
+
+name: monitoring
+
+x-logging: &default-logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d          # 7 din ka data rakho (disk bachao)
+      - --web.enable-lifecycle                    # config reload: curl -X POST localhost:9090/-/reload
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    networks: [default, rag]                      # rag network se api:8010 tak pahunch
+    restart: unless-stopped
+    deploy: { resources: { limits: { memory: 512m } } }
+    logging: *default-logging
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    command: [--config.file=/etc/alertmanager/alertmanager.yml, --storage.path=/alertmanager]
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+      - alertmanager_data:/alertmanager
+    restart: unless-stopped
+    deploy: { resources: { limits: { memory: 64m } } }
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?monitoring/.env mein GRAFANA_ADMIN_PASSWORD set karo}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/rag-api.json
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      # Datasources + dashboards "as code": Grafana start hote hi sab ready
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on: [prometheus, loki]
+    restart: unless-stopped
+    deploy: { resources: { limits: { memory: 256m } } }
+    logging: *default-logging
+
+  loki:
+    image: grafana/loki:3.4.2
+    command: [-config.file=/etc/loki/loki.yml]
+    volumes:
+      - ./loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki_data:/loki
+    restart: unless-stopped
+    deploy: { resources: { limits: { memory: 512m } } }
+    logging: *default-logging
+
+  alloy:
+    image: grafana/alloy:v1.7.5
+    command: [run, /etc/alloy/config.alloy, --storage.path=/var/lib/alloy/data, --server.http.listen-addr=0.0.0.0:12345]
+    ports:
+      - "127.0.0.1:12345:12345"
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro   # containers dhoondhne + unke logs padhne ke liye
+      - alloy_data:/var/lib/alloy/data
+    depends_on: [loki]
+    restart: unless-stopped
+    deploy: { resources: { limits: { memory: 256m } } }
+    logging: *default-logging
+
+  # Machine (host) ke metrics: CPU, RAM, disk, network
+  node-exporter:
+    image: prom/node-exporter:v1.9.0
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/rootfs
+      - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc|run|snap|var/lib/docker)($$|/)
+    pid: host
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro,rslave
+    restart: unless-stopped
+    deploy: { resources: { limits: { memory: 64m } } }
+    logging: *default-logging
+
+  # Har container ke metrics: CPU, RAM, network
+  # NOTE: is machine ka Docker "containerd snapshotter" use karta hai. cAdvisor ka Docker mode
+  # ise nahi samajhta ("failed to identify the read-write layer ID", google/cadvisor#3643),
+  # isliye cAdvisor seedha containerd (namespace "moby" = Docker ke containers) se padhta hai.
+  # Trade-off: container name nahi milta, isliye dashboards "image" label se pehchante hain.
+  cadvisor:
+    image: ghcr.io/google/cadvisor:v0.53.0
+    command:
+      - --containerd=/run/containerd/containerd.sock
+      - --containerd-namespace=moby
+      - --docker_only=false
+      - --housekeeping_interval=15s
+      # Sirf zaroori metrics (baaki bahut saare series banate hain = RAM/disk waste)
+      - --disable_metrics=percpu,sched,tcp,udp,disk,diskIO,hugetlb,referenced_memory,cpu_topology,resctrl,advtcp,process,memory_numa,cpuset,perf_event
+    privileged: true
+    devices: [/dev/kmsg]
+    volumes:
+      - /:/rootfs:ro
+      - /sys:/sys:ro
+      - /run/containerd/containerd.sock:/run/containerd/containerd.sock:ro
+      - /dev/disk/:/dev/disk:ro
+    restart: unless-stopped
+    deploy: { resources: { limits: { memory: 256m } } }
+    logging: *default-logging
+
+networks:
+  rag:
+    external: true
+    name: rag_default          # app stack (rag) ka network
+
+volumes:
+  prometheus_data:
+  alertmanager_data:
+  grafana_data:
+  loki_data:
+  alloy_data:

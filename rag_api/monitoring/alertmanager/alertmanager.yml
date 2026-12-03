@@ -1,0 +1,36 @@
+# Alertmanager: Prometheus ke alerts ko group karta hai, duplicate hatata hai, aur sahi jagah bhejta hai.
+#
+# Abhi alerts sirf UI (http://localhost:9093) aur Grafana mein dikhte hain.
+# Email/Slack/Telegram par bhejne ke liye neeche "receivers" mein config jodo (example comments mein).
+
+route:
+  receiver: default
+  group_by: [alertname]
+  group_wait: 30s          # pehla alert aane ke baad 30s ruko: saath wale alerts ek message mein
+  group_interval: 5m
+  repeat_interval: 4h      # same alert har 4 ghante yaad dilao (spam nahi)
+  routes:
+    - matchers: [severity="critical"]
+      receiver: default
+      repeat_interval: 1h
+
+receivers:
+  - name: default
+    # --- Email (Gmail: App Password chahiye, normal password nahi) ---
+    # email_configs:
+    #   - to: you@example.com
+    #     from: you@example.com
+    #     smarthost: smtp.gmail.com:587
+    #     auth_username: you@example.com
+    #     auth_password_file: /etc/alertmanager/smtp_password   # secret file, git mein nahi
+    #
+    # --- Slack ---
+    # slack_configs:
+    #   - api_url_file: /etc/alertmanager/slack_webhook
+    #     channel: "#alerts"
+    #     send_resolved: true
+
+# Agar API hi down hai to uske "slow"/"errors" wale alerts bhi bhejne ka fayda nahi
+inhibit_rules:
+  - source_matchers: [alertname="RagApiDown"]
+    target_matchers: [alertname=~"RagApi.*|RagChat.*"]

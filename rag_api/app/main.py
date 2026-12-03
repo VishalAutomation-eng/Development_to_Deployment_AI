@@ -20,6 +20,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -28,6 +29,7 @@ import anthropic
 from fastapi import (Depends, FastAPI, File, HTTPException, Query, Request, Response,
                      UploadFile, status)
 from fastapi.responses import StreamingResponse
+from prometheus_fastapi_instrumentator import Instrumentator
 
 from .auth import current_workspace, require_admin
 from .config import get_settings
@@ -35,6 +37,7 @@ from .db import Database, get_db
 from .embeddings import get_embedder
 from .jobs import IngestionQueue, upload_path
 from .llm import get_llm
+from .metrics import CHAT_DURATION, CHAT_REQUESTS, CHAT_TIME_TO_FIRST_TOKEN
 from .schemas import (ChatRequest, CreateKeyRequest, CreateKeyResponse, DocumentInfo,
                       HealthResponse, JobInfo, JobStatus, UploadResponse, WhoAmI)
 from .vectorstore import get_vectorstore
@@ -56,6 +59,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="RAG API", version="0.2.0", lifespan=lifespan)
+
+# Prometheus: har endpoint ka request count / status / latency -> GET /metrics
+# /health ko gin'na nahi (Docker har 30s ping karta hai, graphs mein noise).
+# /metrics sirf andar ke Docker network ke liye hai: Nginx ise bahar se block karta hai.
+Instrumentator(excluded_handlers=["/metrics", "/health"]).instrument(app).expose(
+    app, include_in_schema=False)
 
 
 def _owned_doc(db: Database, ws: str, *, document_id: str | None = None,
@@ -168,6 +177,10 @@ def sse(event: str, data) -> str:
 
 async def chat_events(req: ChatRequest, ws: str, request: Request) -> AsyncIterator[str]:
     s = get_settings()
+    started = time.perf_counter()
+    first_token = True
+    # Default: stream beech mein band hua (client gaya / cancel). Neeche sahi outcome set hota hai.
+    outcome = "client_disconnected"
     try:
         qvec = await asyncio.to_thread(get_embedder().embed_query, req.question)
         sources = await asyncio.to_thread(
@@ -179,21 +192,31 @@ async def chat_events(req: ChatRequest, ws: str, request: Request) -> AsyncItera
         if not sources:
             yield sse("token", {"text": "Is workspace mein abhi koi indexed document nahi hai."})
             yield sse("done", {"finish_reason": "no_context"})
+            outcome = "no_context"
             return
 
         async for piece in get_llm().stream_answer(req.question, sources):
             if await request.is_disconnected():
                 log.info("client disconnected, stopping stream")
                 return
+            if first_token:
+                CHAT_TIME_TO_FIRST_TOKEN.observe(time.perf_counter() - started)
+                first_token = False
             yield sse("token", {"text": piece})
         yield sse("done", {"finish_reason": "stop"})
+        outcome = "ok"
 
     except anthropic.APIError as e:
+        outcome = "error"
         log.exception("LLM error")
         yield sse("error", {"message": f"LLM error: {e.__class__.__name__}"})
     except Exception as e:
+        outcome = "error"
         log.exception("chat failed")
         yield sse("error", {"message": f"{type(e).__name__}: {e}"})
+    finally:
+        CHAT_REQUESTS.labels(outcome).inc()
+        CHAT_DURATION.observe(time.perf_counter() - started)
 
 
 @app.post("/chat")

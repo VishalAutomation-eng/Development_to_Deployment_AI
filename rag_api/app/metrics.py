@@ -1,0 +1,47 @@
+"""Prometheus metrics (Phase 3: monitoring).
+
+Do tarah ke metrics:
+  1. HTTP metrics (automatic, prometheus-fastapi-instrumentator): har endpoint ka
+     request count, status (2xx/4xx/5xx), latency. main.py mein setup.
+  2. Business metrics (yahan): jo HTTP metrics nahi bata sakte.
+     - /chat streaming hai: HTTP status hamesha 200 aata hai, chahe stream ke beech LLM fail ho.
+       Isliye chat ka asli outcome + time-to-first-token + poore jawab ka time alag se.
+     - Ingestion background mein hota hai: HTTP request (202) ke baad fail ho sakta hai.
+
+Prometheus har 15s /metrics padhta hai; Grafana graphs aur alerts in par bante hain.
+"""
+from prometheus_client import Counter, Histogram
+
+CHAT_REQUESTS = Counter(
+    "rag_chat_requests_total",
+    "Chat requests by final outcome",
+    ["outcome"],  # ok | no_context | error | client_disconnected
+)
+CHAT_TIME_TO_FIRST_TOKEN = Histogram(
+    "rag_chat_time_to_first_token_seconds",
+    "Question aane se pehle LLM token tak ka time (user ko 'jawab shuru' kab dikha)",
+    buckets=(0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 20, 30),
+)
+CHAT_DURATION = Histogram(
+    "rag_chat_duration_seconds",
+    "Poora chat stream (retrieval + LLM) kitni der chala",
+    buckets=(0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300),
+)
+
+INGESTION_JOBS = Counter(
+    "rag_ingestion_jobs_total",
+    "Background ingestion jobs by result",
+    ["status"],  # completed | failed
+)
+INGESTION_DURATION = Histogram(
+    "rag_ingestion_duration_seconds",
+    "Ek PDF ka parse + chunk + embed + index time",
+    buckets=(0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600),
+)
+INGESTED_CHUNKS = Counter("rag_ingested_chunks_total", "Total chunks indexed")
+
+# Labels pehle se bana do: series 0 se shuru ho, warna rate()/alerts ko pehla event aane tak data hi nahi milta
+for _o in ("ok", "no_context", "error", "client_disconnected"):
+    CHAT_REQUESTS.labels(_o)
+for _s in ("completed", "failed"):
+    INGESTION_JOBS.labels(_s)

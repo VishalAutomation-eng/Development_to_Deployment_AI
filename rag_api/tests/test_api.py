@@ -246,3 +246,29 @@ def test_stuck_job_recovered_on_restart(tmp_path):
         job = wait_job(c, auth, db.get_document(doc_id)["job_id"])
         assert job["status"] == "completed"
         assert vs.count(ws) == job["num_chunks"]     # stale chunk hat gaya, duplicate nahi
+
+
+# ------------------------------------------------------------------ Phase 3: monitoring
+def _metric(text: str, line_prefix: str) -> float:
+    for line in text.splitlines():
+        if line.startswith(line_prefix):
+            return float(line.rsplit(" ", 1)[1])
+    return 0.0
+
+
+def test_metrics_endpoint_counts_chat_and_ingestion(client, tmp_path):
+    before = client.get("/metrics").text
+    auth = new_key(client, ws_name())
+    res = upload(client, auth, make_pdf(tmp_path / "m.pdf", "Metrics are scraped by Prometheus."))
+    assert wait_job(client, auth, res["job_id"])["status"] == "completed"
+    chat(client, auth, "who scrapes metrics")
+
+    r = client.get("/metrics")
+    assert r.status_code == 200
+    after = r.text
+    ok = 'rag_chat_requests_total{outcome="ok"}'
+    done = 'rag_ingestion_jobs_total{status="completed"}'
+    assert _metric(after, ok) == _metric(before, ok) + 1
+    assert _metric(after, done) == _metric(before, done) + 1
+    assert 'http_requests_total{handler="/upload"' in after     # automatic HTTP metrics
+    assert 'handler="/health"' not in after                    # healthcheck noise excluded

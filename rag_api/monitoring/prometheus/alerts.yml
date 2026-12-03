@@ -1,0 +1,105 @@
+# Alert rules: "kab jagaana hai". Har rule ek PromQL query hai; sach ho to alert.
+#   for:  itni der lagataar sach rahe tabhi fire (ek second ki spike par alert nahi)
+#   severity: critical = abhi dekho, warning = aaj dekh lo
+
+groups:
+  - name: rag-api
+    rules:
+      - alert: RagApiDown
+        expr: up{job="rag-api"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "RAG API down hai"
+          description: "Prometheus 1 min se api:8010/metrics tak nahi pahunch pa raha. `docker compose ps` aur `docker compose logs api` dekho."
+
+      - alert: RagApiHighErrorRate
+        expr: |
+          sum(rate(http_requests_total{job="rag-api", status="5xx"}[5m]))
+            / sum(rate(http_requests_total{job="rag-api"}[5m])) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "5% se zyada requests 5xx de rahi hain"
+          description: "Error rate {{ $value | humanizePercentage }}. Grafana logs panel mein ERROR dekho."
+
+      - alert: RagApiSlowResponses
+        # /chat streaming hai: uska time alag metric (rag_chat_*) se dekhte hain
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket{job="rag-api", handler!="/chat"}[5m]))) > 2
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "API slow: p95 latency 2s se zyada"
+          description: "p95 = {{ $value | humanizeDuration }}"
+
+      - alert: RagChatErrors
+        # HTTP 200 ke baad stream ke andar error: HTTP metrics ise nahi pakadte, isliye business metric
+        expr: increase(rag_chat_requests_total{outcome="error"}[5m]) > 2
+        labels: { severity: warning }
+        annotations:
+          summary: "Chat stream mein errors (LLM/embedding service?)"
+          description: "Pichhle 5 min mein {{ $value | printf \"%.0f\" }} chat errors. Remote GPU server (Ollama/embedding) check karo."
+
+      - alert: RagChatSlowFirstToken
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(rag_chat_time_to_first_token_seconds_bucket[10m]))) > 10
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "User ko pehla token aane mein 10s se zyada lag raha hai (p95)"
+
+      - alert: RagIngestionFailures
+        expr: increase(rag_ingestion_jobs_total{status="failed"}[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "PDF ingestion fail hui"
+          description: "GET /documents?status=failed se error message dekho."
+
+  - name: containers
+    rules:
+      - alert: ContainerNearMemoryLimit
+        expr: |
+          container_memory_working_set_bytes{container_app=~"rag-.*"}
+            / (container_spec_memory_limit_bytes{container_app=~"rag-.*"} > 0) > 0.9
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.container_app }} ({{ $labels.name }}) memory limit ke 90% par"
+          description: "Limit cross hui to Docker container ko OOM-kill karega."
+
+  - name: host
+    rules:
+      - alert: HostDiskSpaceLow
+        expr: |
+          node_filesystem_avail_bytes{mountpoint="/", fstype!~"tmpfs|overlay"}
+            / node_filesystem_size_bytes{mountpoint="/", fstype!~"tmpfs|overlay"} < 0.10
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Disk 90% se zyada bhar gayi"
+          description: "Sirf {{ $value | humanizePercentage }} khaali. `docker system df` aur `docker image prune` dekho."
+
+      - alert: HostMemoryLow
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Machine par 10% se kam RAM bachi hai"
+
+      - alert: HostHighCpu
+        expr: 1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m])) > 0.90
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "CPU 10 min se 90% se upar"
+
+  - name: monitoring
+    rules:
+      - alert: MonitoringTargetDown
+        expr: up{job!="rag-api"} == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Monitoring component {{ $labels.job }} down"

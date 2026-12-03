@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: rag
+    folder: RAG
+    type: file
+    allowUiUpdates: true       # UI mein badal sakte ho (lekin permanent change JSON file mein karo)
+    options:
+      path: /var/lib/grafana/dashboards
