@@ -1,0 +1,52 @@
+# Jenkins Configuration as Code (JCasC)
+# Jenkins har start par ye file padh ke khud ko configure karta hai.
+# Fayda: container/volume ud jaaye to bhi Jenkins same ban jaata hai. UI mein click-click nahi.
+
+jenkins:
+  systemMessage: "RAG API CI/CD lab: configured as code (rag_api/ci/casc.yaml)"
+  numExecutors: 2
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+        - id: "admin"
+          password: "${JENKINS_ADMIN_PASSWORD}"      # ci/.env se aata hai (git mein nahi)
+  authorizationStrategy:
+    loggedInUsersCanDoAnything:
+      allowAnonymousRead: false                      # bina login kuch nahi dikhega
+
+unclassified:
+  location:
+    url: "http://localhost:8081/"
+
+# App ki .env (secrets) Jenkins Credentials store mein "Secret file" ke roop mein.
+# Pipeline ise withCredentials() se use karta hai: logs mein secret print nahi hota.
+credentials:
+  system:
+    domainCredentials:
+      - credentials:
+          - file:
+              scope: GLOBAL
+              id: "rag-env"
+              description: "RAG API runtime .env (secrets)"
+              fileName: "rag.env"
+              secretBytes: "${readFileBase64:/run/secrets/rag.env}"
+
+# Pipeline job (Job DSL se). Pipeline ke steps repo ki rag_api/Jenkinsfile mein hain.
+jobs:
+  - script: >
+      pipelineJob('rag-api') {
+        description('RAG API: build -> test -> push -> deploy -> smoke test (rollback on failure)')
+        definition {
+          cpsScm {
+            scm {
+              git {
+                remote { url('${REPO_URL}') }
+                branch('*/main')
+              }
+            }
+            scriptPath('rag_api/Jenkinsfile')
+            lightweight(true)
+          }
+        }
+      }

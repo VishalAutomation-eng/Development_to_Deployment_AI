@@ -12,9 +12,13 @@ name: rag
 services:
   api:
     build: .
-    # Image ka naam + version. Jenkins (Phase 2) APP_VERSION set karega, jaise build-12
-    image: rag-api:${APP_VERSION:-latest}
-    env_file: .env                  # secrets + remote services (git mein nahi)
+    # Image ka naam + version. Jenkins REGISTRY=localhost:5000/ aur APP_VERSION=build-12-abc1234 set karta hai.
+    # Manual chalao to: rag-api:latest
+    image: ${REGISTRY:-}rag-api:${APP_VERSION:-latest}
+    env_file:
+      # Secrets + remote services (git mein nahi). Jenkins apne Credentials store se ENV_FILE deta hai.
+      - path: ${ENV_FILE:-.env}
+        required: false             # "build" ke time secrets ki zaroorat nahi
     environment:
       # Data image ke andar nahi, volume mein (Dockerfile mein bhi default yahi hai)
       RAG_UPLOAD_DIR: /data/uploads
@@ -39,11 +43,10 @@ services:
         max-file: "3"
 
   nginx:
-    image: nginx:1.27-alpine
+    build: ./deploy/nginx           # nginx.conf image ke andar baked hai (deploy/nginx/Dockerfile)
+    image: ${REGISTRY:-}rag-nginx:${APP_VERSION:-latest}
     ports:
       - "8088:80"                   # host:container (80 aur 8080 aapki machine par busy hain)
-    volumes:
-      - ./deploy/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       api:
         condition: service_healthy  # API healthy hone ke baad hi Nginx start ho

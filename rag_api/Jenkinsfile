@@ -1,0 +1,117 @@
+// RAG API: CI/CD pipeline (Pipeline as Code)
+// GitHub par push -> (2 min mein) Jenkins: build -> test -> push -> deploy -> smoke test
+// Deploy fail ho to pichhla version wapas (rollback).
+
+pipeline {
+    agent any
+
+    options {
+        timestamps()                                   // har log line par time
+        disableConcurrentBuilds()                      // ek time par ek hi deploy
+        buildDiscarder(logRotator(numToKeepStr: '20')) // purane builds ki history saaf
+        timeout(time: 30, unit: 'MINUTES')
+    }
+
+    triggers {
+        pollSCM('H/2 * * * *')   // har ~2 min GitHub check (webhook localhost tak nahi pahunch sakta)
+    }
+
+    environment {
+        REGISTRY = 'localhost:5000/'   // local registry (AWS par ye ECR ka URL hota)
+    }
+
+    stages {
+        stage('Version') {
+            steps {
+                script {
+                    // Har build ka unique, traceable version: build number + git commit
+                    env.APP_VERSION = "build-${env.BUILD_NUMBER}-${env.GIT_COMMIT.take(7)}"
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${env.GIT_COMMIT.take(7)}"
+                }
+                echo "Version: ${env.APP_VERSION}"
+            }
+        }
+
+        stage('Build') {
+            steps {
+                dir('rag_api') {
+                    sh 'docker compose build'   // api + nginx images, tag: localhost:5000/rag-*:<version>
+                }
+            }
+        }
+
+        stage('Test') {
+            steps {
+                // Wahi image test karo jo deploy hogi (laptop wala code nahi)
+                sh 'docker run --rm ${REGISTRY}rag-api:${APP_VERSION} python -m pytest -q -p no:cacheprovider'
+            }
+        }
+
+        stage('Push') {
+            steps {
+                dir('rag_api') {
+                    sh 'docker compose push'    // registry mein save: rollback ke liye har version mil jaayega
+                }
+            }
+        }
+
+        stage('Deploy') {
+            steps {
+                script {
+                    // Abhi kaunsa version chal raha hai? Fail hone par isi par wapas jaayenge.
+                    def current = sh(script: "docker inspect rag-api-1 --format '{{.Config.Image}}' 2>/dev/null || true",
+                                     returnStdout: true).trim()
+                    def prefix = "${env.REGISTRY}rag-api:"
+                    env.PREV_VERSION = current.startsWith(prefix) ? current.substring(prefix.length()) : ''
+                    echo "Running now: ${current ?: 'nothing'} | rollback target: ${env.PREV_VERSION ?: 'none'}"
+                    env.DEPLOY_STARTED = 'true'
+                }
+                dir('rag_api') {
+                    // .env (secrets) Jenkins Credentials se: file sirf is step tak rehti hai, logs mein masked
+                    withCredentials([file(credentialsId: 'rag-env', variable: 'ENV_FILE')]) {
+                        // --wait: tab tak ruko jab tak healthcheck "healthy" na ho jaaye
+                        sh 'docker compose up -d --no-build --wait --wait-timeout 180'
+                    }
+                }
+            }
+        }
+
+        stage('Smoke test') {
+            steps {
+                dir('rag_api') {
+                    // Asli user ka raasta test karo: Nginx -> API
+                    sh '''
+                        for i in $(seq 1 10); do
+                          if docker compose exec -T nginx wget -qO- http://127.0.0.1/health; then echo; exit 0; fi
+                          sleep 3
+                        done
+                        echo "Smoke test FAILED"; exit 1
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Deployed ${env.APP_VERSION} -> http://localhost:8088"
+        }
+        failure {
+            script {
+                if (env.DEPLOY_STARTED == 'true' && env.PREV_VERSION) {
+                    echo "ROLLBACK -> ${env.PREV_VERSION}"
+                    dir('rag_api') {
+                        withCredentials([file(credentialsId: 'rag-env', variable: 'ENV_FILE')]) {
+                            sh "APP_VERSION=${env.PREV_VERSION} docker compose up -d --no-build --wait --wait-timeout 180"
+                        }
+                    }
+                } else {
+                    echo 'Deploy tak nahi pahunche (ya pichhla version nahi mila): live app ko haath nahi lagaya.'
+                }
+            }
+        }
+        always {
+            sh 'docker image prune -f'   // bina tag wali bekaar images hatao (disk bachao)
+        }
+    }
+}

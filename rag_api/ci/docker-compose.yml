@@ -1,0 +1,44 @@
+# CI/CD infra: Jenkins + private Docker Registry
+#   cd rag_api/ci && docker compose up -d --build
+#   Jenkins:  http://localhost:8081   (user: admin, password: ci/.env mein)
+#   Registry: localhost:5000          (AWS ECR ka local version)
+
+name: ci
+
+services:
+  jenkins:
+    build: .
+    image: rag-jenkins:local
+    ports:
+      - "8081:8080"                 # Jenkins UI (8080 aapki machine par busy hai)
+    environment:
+      JENKINS_ADMIN_PASSWORD: ${JENKINS_ADMIN_PASSWORD:?ci/.env mein JENKINS_ADMIN_PASSWORD set karo}
+      REPO_URL: ${REPO_URL:-https://github.com/VishalAutomation-eng/Development_to_Deployment_AI.git}
+    group_add:
+      - "${DOCKER_GID:-999}"        # host ke docker group ka ID: socket use karne ki permission
+      - "${HOST_USER_GID:-1001}"    # aapke user ka group: app ki .env (chmod 640) padhne ke liye
+    volumes:
+      - jenkins_home:/var/jenkins_home                 # jobs, build history, plugins data
+      - /var/run/docker.sock:/var/run/docker.sock      # host ka Docker engine use karo
+      - ../.env:/run/secrets/rag.env:ro                # app secrets -> Jenkins credential (casc.yaml)
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+    logging: &default-logging
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  registry:
+    image: registry:2
+    ports:
+      - "127.0.0.1:5000:5000"       # sirf is machine se (bahar ke network se nahi)
+    volumes:
+      - registry_data:/var/lib/registry
+    restart: unless-stopped
+    logging: *default-logging
+
+volumes:
+  jenkins_home:
+  registry_data:
