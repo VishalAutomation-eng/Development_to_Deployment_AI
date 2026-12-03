@@ -22,6 +22,8 @@ RUN pip install -r requirements.txt
 # 2) Embedding model build ke time hi download kar lo.
 #    Warna container start hote hi internet se ~130 MB model khinchega (slow + fail ho sakta hai).
 RUN python -c "from fastembed import TextEmbedding; TextEmbedding('BAAI/bge-small-en-v1.5')"
+# Task 3: cross-encoder re-ranker model (~80 MB) bhi image mein
+RUN python -c "from fastembed.rerank.cross_encoder import TextCrossEncoder; TextCrossEncoder('Xenova/ms-marco-MiniLM-L-6-v2')"
 
 # 3) Ab app ka code copy karo (.dockerignore .env/.venv/data ko bahar rakhta hai).
 COPY . .

@@ -60,6 +60,26 @@ class CreateKeyResponse(BaseModel):
 
 class WhoAmI(BaseModel):
     workspace_id: str
+    auth: str = "api_key"            # "api_key" | "jwt"
+    user_id: str | None = None
+
+
+# ---------------------------------------------------------------- Task 3: users + JWT
+class CreateUserRequest(BaseModel):
+    user_id: str = Field(..., pattern=WORKSPACE_PATTERN, examples=["alice"])
+    password: str = Field(..., min_length=8, max_length=128)
+
+
+class TokenRequest(BaseModel):
+    user_id: str = Field(..., max_length=64)
+    password: str = Field(..., max_length=128)
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int = Field(description="seconds")
+    workspaces: list[str] = Field(description="Workspaces jinka member hai (X-Workspace-ID mein bhejo)")
 
 
 class ChatRequest(BaseModel):
@@ -82,3 +102,6 @@ class HealthResponse(BaseModel):
     status: str
     llm_mode: str
     embedding_provider: str
+    retrieval_mode: str | None = None    # Task 3: dense | bm25 | hybrid
+    reranker: str | None = None
+    tenancy: str | None = None

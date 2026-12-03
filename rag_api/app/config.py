@@ -17,7 +17,13 @@ class Settings(BaseSettings):
     # --- Storage ---
     upload_dir: Path = BASE_DIR / "data" / "uploads"
     milvus_uri: str = str(BASE_DIR / "data" / "milvus_rag.db")  # Milvus Lite = local file
-    collection_name: str = "rag_chunks"
+    # Task 3: schema badla (BM25 sparse field) -> naya collection. Startup pe purane documents
+    # apne aap re-index hote hain (main.py lifespan -> reindex_missing).
+    collection_name: str = "rag_chunks_v2"
+    # Multi-tenancy (Task 3):
+    #   "partition_key"            = ek collection, workspace_id partition key + filter (default)
+    #   "collection_per_workspace" = har workspace ka alag collection (physical isolation)
+    tenancy: str = "partition_key"
     sqlite_path: str = str(BASE_DIR / "data" / "rag_meta.db")  # Task 2: jobs/docs/keys
 
     # --- Auth (Task 2) ---
@@ -41,6 +47,20 @@ class Settings(BaseSettings):
 
     # --- Retrieval ---
     top_k: int = 5
+    # Task 3: "dense" (sirf vectors) | "bm25" (sirf keywords) | "hybrid" (dono + RRF fusion)
+    retrieval_mode: str = "hybrid"
+    candidate_k: int = 20       # hybrid ki har leg + reranker ko itne candidates (top-20 -> top-5)
+    rrf_k: int = 60             # Reciprocal Rank Fusion constant: score = sum 1/(rrf_k + rank)
+    bm25_stemming: bool = True  # Milvus Lite mein english stemmer nahi, isliye Python mein (app/text.py)
+    # Cross-encoder re-ranker: "fastembed" (local ONNX) | "none"
+    reranker: str = "fastembed"
+    reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+
+    # --- JWT auth (Task 3) --- khaali secret = JWT band (sirf API keys chalengi)
+    jwt_secret: str = ""
+    jwt_ttl_minutes: int = 30
+    jwt_issuer: str = "rag-api"
+    jwt_audience: str = "rag-api"
 
     # --- LLM ---
     # "auto" = ollama_url set ho to Ollama/vLLM, warna Anthropic key ho to Claude, warna extractive.

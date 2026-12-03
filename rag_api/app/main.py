@@ -1,17 +1,22 @@
-"""FastAPI app — Task 2: auth + persistent jobs + document management.
+"""FastAPI app: auth + persistent jobs + document management + hybrid retrieval (Task 3).
 
-  POST   /admin/keys            (admin token)  workspace ke liye naya API key
-  GET    /me                    key kis workspace ki hai
+  POST   /admin/keys                                   (admin) workspace ke liye naya API key
+  POST   /admin/users                                  (admin) naya user (JWT login ke liye)
+  PUT    /admin/workspaces/{ws}/members/{user_id}      (admin) user ko workspace ka member banao
+  DELETE /admin/workspaces/{ws}/members/{user_id}      (admin) membership hatao (turant asar)
+  POST   /auth/token            user_id + password -> JWT (30 min)
+  GET    /me                    kaun hoon, kis workspace mein
   POST   /upload                PDF -> 202 + job_id (duplicate content -> 200, naya job nahi)
   GET    /jobs/{job_id}         ingestion status (sirf apne workspace ka)
   GET    /jobs                  workspace ke jobs
   GET    /documents             list (?status=&limit=&offset=)
   GET    /documents/{id}
   DELETE /documents/{id}        chunks (Milvus) + file + row hatao
-  POST   /chat                  SSE stream
+  POST   /chat                  SSE stream (hybrid search -> re-rank -> LLM)
   GET    /health                (public)
 
-Workspace HAMESHA `Depends(current_workspace)` se aata hai — kabhi request body/form se nahi.
+Auth: `Bearer rag_...` (API key, ek workspace) YA `Bearer <JWT>` + `X-Workspace-ID` (membership check).
+Workspace HAMESHA `Depends(current_workspace)` se aata hai, kabhi request body/form se nahi.
 Dusre workspace ka resource maango to 404 (403 nahi): "exist karta hai" ye bhi leak na ho.
 
 Run:  RAG_ADMIN_TOKEN=secret uvicorn app.main:app --port 8010
@@ -26,20 +31,23 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import anthropic
-from fastapi import (Depends, FastAPI, File, HTTPException, Query, Request, Response,
+from fastapi import (Depends, FastAPI, File, HTTPException, Path, Query, Request, Response,
                      UploadFile, status)
 from fastapi.responses import StreamingResponse
 from prometheus_fastapi_instrumentator import Instrumentator
 
-from .auth import current_workspace, require_admin
+from .auth import Principal, current_principal, current_workspace, issue_token, require_admin
 from .config import get_settings
 from .db import Database, get_db
 from .embeddings import get_embedder
 from .jobs import IngestionQueue, upload_path
 from .llm import get_llm
 from .metrics import CHAT_DURATION, CHAT_REQUESTS, CHAT_TIME_TO_FIRST_TOKEN
-from .schemas import (ChatRequest, CreateKeyRequest, CreateKeyResponse, DocumentInfo,
-                      HealthResponse, JobInfo, JobStatus, UploadResponse, WhoAmI)
+from .reranker import get_reranker
+from .retrieval import retrieve
+from .schemas import (WORKSPACE_PATTERN, ChatRequest, CreateKeyRequest, CreateKeyResponse,
+                      CreateUserRequest, DocumentInfo, HealthResponse, JobInfo, JobStatus,
+                      TokenRequest, TokenResponse, UploadResponse, WhoAmI)
 from .vectorstore import get_vectorstore
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -51,14 +59,37 @@ async def lifespan(app: FastAPI):
     s = get_settings()
     await asyncio.to_thread(get_embedder)
     await asyncio.to_thread(get_vectorstore)
+    await asyncio.to_thread(get_reranker)  # cross-encoder model pehle hi load (pehla chat slow na ho)
+    reindexed = await asyncio.to_thread(reindex_missing)
     app.state.queue = IngestionQueue(get_db(), s.ingestion_workers)
-    await app.state.queue.start()          # atke hue jobs bhi yahin recover hote hain
-    log.info("ready: embedder=%s llm=%s", s.embedding_provider, get_llm().mode)
+    await app.state.queue.start()          # atke hue jobs (aur re-index wale) yahin queue hote hain
+    log.info("ready: embedder=%s retrieval=%s reranker=%s tenancy=%s llm=%s reindex=%d",
+             s.embedding_provider, s.retrieval_mode, s.reranker, s.tenancy, get_llm().mode, reindexed)
     yield
     await app.state.queue.stop()
 
 
-app = FastAPI(title="RAG API", version="0.2.0", lifespan=lifespan)
+def reindex_missing() -> int:
+    """Task 3 migration: index ka schema/collection badla (BM25 field, tenancy strategy) to SQLite
+    mein 'completed' documents naye index mein nahi hain. Unki original PDF disk par hai, isliye
+    unhe queue mein wapas daal do: worker dobara parse + embed + index karega. Idempotent: jo
+    document index mein already hai use chhoota nahi."""
+    db, vs = get_db(), get_vectorstore()
+    n = 0
+    for doc in db.completed_documents():
+        if not vs.has_document(workspace_id=doc["workspace_id"], document_id=doc["document_id"]):
+            if upload_path(doc["document_id"]).exists():
+                db.requeue_document(doc["document_id"])
+                n += 1
+            else:
+                db.update_document(doc["document_id"], status="failed",
+                                   error="re-index needed but original file is missing")
+    if n:
+        log.info("re-indexing %d documents into %s", n, vs.collection)
+    return n
+
+
+app = FastAPI(title="RAG API", version="0.3.0", lifespan=lifespan)
 
 # Prometheus: har endpoint ka request count / status / latency -> GET /metrics
 # /health ko gin'na nahi (Docker har 30s ping karta hai, graphs mein noise).
@@ -83,9 +114,50 @@ async def create_key(body: CreateKeyRequest) -> CreateKeyResponse:
     return CreateKeyResponse(workspace_id=body.workspace_id, api_key=key)
 
 
+@app.post("/admin/users", status_code=201, dependencies=[Depends(require_admin)], tags=["admin"])
+async def create_user(body: CreateUserRequest) -> dict:
+    if not await asyncio.to_thread(get_db().create_user, body.user_id, body.password):
+        raise HTTPException(409, "User already exists")
+    return {"user_id": body.user_id}
+
+
+_WS_PATH = Path(..., pattern=WORKSPACE_PATTERN)
+_USER_PATH = Path(..., pattern=WORKSPACE_PATTERN)
+
+
+@app.put("/admin/workspaces/{workspace_id}/members/{user_id}", status_code=204,
+         dependencies=[Depends(require_admin)], tags=["admin"])
+async def add_member(workspace_id: str = _WS_PATH, user_id: str = _USER_PATH) -> Response:
+    db = get_db()
+    if not db.user_active(user_id):
+        raise HTTPException(404, "User not found")
+    db.add_member(user_id, workspace_id)
+    return Response(status_code=204)
+
+
+@app.delete("/admin/workspaces/{workspace_id}/members/{user_id}", status_code=204,
+            dependencies=[Depends(require_admin)], tags=["admin"])
+async def remove_member(workspace_id: str = _WS_PATH, user_id: str = _USER_PATH) -> Response:
+    if not get_db().remove_member(user_id, workspace_id):
+        raise HTTPException(404, "Membership not found")
+    return Response(status_code=204)
+
+
+@app.post("/auth/token", response_model=TokenResponse, tags=["auth"])
+async def login(body: TokenRequest) -> TokenResponse:
+    """User login -> short-lived JWT. (Production mein ye kaam SSO/IdP karta hai: Okta, Auth0,
+    Cognito; API sirf token verify karti hai. Yahan seekhne ke liye apna chhota issuer.)"""
+    db = get_db()
+    if not await asyncio.to_thread(db.authenticate, body.user_id, body.password):
+        raise HTTPException(401, "Invalid user or password", headers={"WWW-Authenticate": "Bearer"})
+    token, ttl = issue_token(body.user_id)
+    return TokenResponse(access_token=token, expires_in=ttl,
+                         workspaces=db.workspaces_for_user(body.user_id))
+
+
 @app.get("/me", response_model=WhoAmI)
-async def me(ws: str = Depends(current_workspace)) -> WhoAmI:
-    return WhoAmI(workspace_id=ws)
+async def me(p: Principal = Depends(current_principal)) -> WhoAmI:
+    return WhoAmI(workspace_id=p.workspace_id, auth=p.auth, user_id=p.user_id)
 
 
 # ---------------------------------------------------------------- upload / jobs
@@ -182,11 +254,8 @@ async def chat_events(req: ChatRequest, ws: str, request: Request) -> AsyncItera
     # Default: stream beech mein band hua (client gaya / cancel). Neeche sahi outcome set hota hai.
     outcome = "client_disconnected"
     try:
-        qvec = await asyncio.to_thread(get_embedder().embed_query, req.question)
-        sources = await asyncio.to_thread(
-            get_vectorstore().search,
-            workspace_id=ws, query_vector=qvec, top_k=req.top_k or s.top_k,
-        )
+        # Task 3: hybrid (dense + BM25, RRF) -> cross-encoder re-rank. Workspace auth se aata hai.
+        sources = await asyncio.to_thread(retrieve, ws, req.question, req.top_k or s.top_k)
         yield sse("sources", [src.model_dump() for src in sources])
 
         if not sources:
@@ -233,4 +302,5 @@ async def chat(req: ChatRequest, request: Request,
 @app.get("/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
     s = get_settings()
-    return HealthResponse(status="ok", llm_mode=get_llm().mode, embedding_provider=s.embedding_provider)
+    return HealthResponse(status="ok", llm_mode=get_llm().mode, embedding_provider=s.embedding_provider,
+                          retrieval_mode=s.retrieval_mode, reranker=s.reranker, tenancy=s.tenancy)

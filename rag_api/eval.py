@@ -8,6 +8,12 @@
     python eval.py --embedding-provider hash               # dumb baseline se compare
     python eval.py --judge-provider claude                 # alag judge (self-judging bias se bachne ko)
 
+  Task 3 (retrieval experiments):
+    python eval.py --retrieval-mode dense --reranker none --retrieval-only   # Task 2 baseline
+    python eval.py --retrieval-mode hybrid --reranker fastembed             # hybrid + re-rank
+    python eval.py --tenancy collection_per_workspace --retrieval-only      # tenancy strategy compare
+    python scripts/eval_compare.py                                          # poori before/after table
+
 Kya hota hai:
   1. Golden set load + validate (har evidence sach mein us PDF mein hai?)
   2. Fresh eval index: data/sample_pdfs/<workspace>/*.pdf -> SAME pipeline (parse/chunk/embed)
@@ -49,6 +55,14 @@ def parse_args() -> argparse.Namespace:
                     help="default: wahi provider jo answers deta hai")
     ap.add_argument("--judge-model", default=None, help="default: provider ka configured model")
     ap.add_argument("--show-misses", type=int, default=10, help="kitne retrieval misses print karein")
+    # Task 3
+    ap.add_argument("--retrieval-mode", choices=["dense", "bm25", "hybrid"])
+    ap.add_argument("--reranker", choices=["fastembed", "none"])
+    ap.add_argument("--reranker-model")
+    ap.add_argument("--candidate-k", type=int, help="re-ranker / hybrid legs ko kitne candidates")
+    ap.add_argument("--tenancy", choices=["partition_key", "collection_per_workspace"])
+    ap.add_argument("--no-bm25-stemming", action="store_true")
+    ap.add_argument("--json-summary", action="store_true", help="last line: summary JSON (scripts ke liye)")
     return ap.parse_args()
 
 
@@ -68,6 +82,13 @@ def configure_env(args: argparse.Namespace) -> Path:
         os.environ["RAG_CHUNK_OVERLAP"] = str(args.chunk_overlap)
     if args.embedding_provider:
         os.environ["RAG_EMBEDDING_PROVIDER"] = args.embedding_provider
+    for flag, env in (("retrieval_mode", "RAG_RETRIEVAL_MODE"), ("reranker", "RAG_RERANKER"),
+                      ("reranker_model", "RAG_RERANKER_MODEL"), ("candidate_k", "RAG_CANDIDATE_K"),
+                      ("tenancy", "RAG_TENANCY")):
+        if getattr(args, flag) is not None:
+            os.environ[env] = str(getattr(args, flag))
+    if args.no_bm25_stemming:
+        os.environ["RAG_BM25_STEMMING"] = "false"
     return index_path
 
 
@@ -100,6 +121,8 @@ def build_index(corpus: Path) -> dict[tuple[str, str], str]:
             n_chunks += len(chunks)
     print(f"Indexed {n_docs} documents -> {n_chunks} chunks "
           f"(chunk_size={s.chunk_size}, overlap={s.chunk_overlap}, embedder={s.embedding_provider})")
+    print(f"Retrieval: mode={s.retrieval_mode} reranker={s.reranker} candidate_k={s.candidate_k} "
+          f"tenancy={s.tenancy} bm25_stemming={s.bm25_stemming}")
     return texts
 
 
@@ -119,16 +142,15 @@ def validate_golden(golden: list[dict], texts: dict[tuple[str, str], str]) -> No
 
 
 def run_retrieval(golden: list[dict], top_k: int) -> list[dict]:
-    from app.embeddings import get_embedder
-    from app.vectorstore import get_vectorstore
+    # Task 3: SAME pipeline jo /chat use karta hai (dense/BM25/hybrid + re-ranker)
+    from app.retrieval import retrieve
     from evaluation.metrics import first_relevant_rank, hit_at_k, is_relevant, reciprocal_rank
 
-    emb, vs = get_embedder(), get_vectorstore()
+    retrieve(golden[0]["workspace_id"], "warm up")      # model loading ko latency mein mat gino
     results = []
     for g in golden:
         t0 = time.perf_counter()
-        sources = vs.search(workspace_id=g["workspace_id"],
-                            query_vector=emb.embed_query(g["question"]), top_k=top_k)
+        sources = retrieve(g["workspace_id"], g["question"], top_k)
         rel = [is_relevant(s.filename, s.text, g["source"]["filename"], g["source"]["evidence"])
                for s in sources]
         results.append({
@@ -137,6 +159,7 @@ def run_retrieval(golden: list[dict], top_k: int) -> list[dict]:
                            "relevant": r} for s, r in zip(sources, rel)],
             "rank": first_relevant_rank(rel),
             "hit": hit_at_k(rel, top_k),
+            "hit1": hit_at_k(rel, 1),
             "rr": reciprocal_rank(rel, top_k),
             "retrieval_ms": round((time.perf_counter() - t0) * 1000, 1),
             "_sources": sources,
@@ -177,9 +200,12 @@ def fmt(v: float | None) -> str:
 
 def summarize(rows: list[dict]) -> dict:
     from evaluation.metrics import mean
+    lat = sorted(r["retrieval_ms"] for r in rows)
     return {
         "n": len(rows),
         "hit_rate": mean([r["hit"] for r in rows]),
+        "hit_at_1": mean([r["hit1"] for r in rows]),
+        "latency_p50_ms": lat[len(lat) // 2] if lat else None,
         "mrr": mean([r["rr"] for r in rows]),
         "faithfulness": mean([r.get("faithfulness") for r in rows]),
         "answer_relevance": mean([r.get("relevance") for r in rows]),
@@ -190,13 +216,16 @@ def print_table(results: list[dict], k: int, answer_note: str | None) -> dict:
     groups = {"ALL": results}
     for ws in sorted({r["workspace_id"] for r in results}):
         groups[ws] = [r for r in results if r["workspace_id"] == ws]
+    for cat in sorted({r["category"] for r in results if r.get("category")}):   # hard set: question type
+        groups[f"cat:{cat}"] = [r for r in results if r.get("category") == cat]
     summaries = {name: summarize(rows) for name, rows in groups.items()}
 
-    head = f"{'subset':<13}{'N':>4}  {'hit@' + str(k):>7}  {'MRR@' + str(k):>7}  {'faithful':>8}  {'ans_rel':>7}"
+    head = (f"{'subset':<13}{'N':>4}  {'hit@1':>7}  {'hit@' + str(k):>7}  {'MRR@' + str(k):>7}  "
+            f"{'faithful':>8}  {'ans_rel':>7}  {'p50 ms':>7}")
     print("\n" + head + "\n" + "-" * len(head))
     for name, s in summaries.items():
-        print(f"{name:<13}{s['n']:>4}  {fmt(s['hit_rate']):>7}  {fmt(s['mrr']):>7}  "
-              f"{fmt(s['faithfulness']):>8}  {fmt(s['answer_relevance']):>7}")
+        print(f"{name:<13}{s['n']:>4}  {fmt(s['hit_at_1']):>7}  {fmt(s['hit_rate']):>7}  {fmt(s['mrr']):>7}  "
+              f"{fmt(s['faithfulness']):>8}  {fmt(s['answer_relevance']):>7}  {s['latency_p50_ms']:>7.1f}")
     print("-" * len(head))
     if answer_note:
         print(f"faithful / ans_rel: {answer_note}")
@@ -264,12 +293,17 @@ def main() -> None:
         "config": {"top_k": args.top_k, "chunk_size": s.chunk_size, "chunk_overlap": s.chunk_overlap,
                    "embedding_provider": s.embedding_provider,
                    "embedding_model": get_vectorstore().embedder_id,
+                   "retrieval_mode": s.retrieval_mode, "reranker": s.reranker,
+                   "reranker_model": s.reranker_model if s.reranker != "none" else None,
+                   "candidate_k": s.candidate_k, "tenancy": s.tenancy, "bm25_stemming": s.bm25_stemming,
                    "generator": None if answer_note else gen_provider, "judge": judge_desc,
-                   "golden_set": str(args.golden.relative_to(ROOT)), "n": len(results)},
+                   "golden_set": str(args.golden.resolve().relative_to(ROOT)), "n": len(results)},
         "summary": summaries,
         "rows": [{k: v for k, v in r.items() if k != "_sources"} for r in results],
     }, indent=2, default=str))
     print(f"\nSaved {out.relative_to(ROOT)}  ({time.perf_counter() - t0:.1f}s)")
+    if args.json_summary:
+        print("SUMMARY_JSON " + json.dumps({"file": str(out.relative_to(ROOT)), "summary": summaries}))
 
 
 if __name__ == "__main__":

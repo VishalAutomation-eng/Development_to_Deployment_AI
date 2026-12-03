@@ -8,6 +8,12 @@ Ab teen tables ek SQLite file mein:
   documents    (document_id, job_id, workspace_id, filename, sha256, status, stage,
                 num_pages, num_chunks, error, created_at, updated_at)
 
+Task 3 (JWT users):
+  users        (user_id, password_hash, created_at, disabled)
+  memberships  (user_id, workspace_id, role, created_at)   <- "kaun kis workspace ka member hai"
+  Membership JWT ke andar NAHI hai: har request pe DB se check hoti hai, isliye kisi ko workspace se
+  hatao to agli request se hi access band (token expire hone ka intezaar nahi).
+
 Ek document = ek ingestion job, isliye job ki saari fields documents row mein hi hain.
 Milvus mein vectors hain, SQLite mein "kaunsa document kis haal mein hai" — dono ka kaam alag.
 
@@ -55,6 +61,19 @@ CREATE TABLE IF NOT EXISTS documents (
 CREATE INDEX IF NOT EXISTS idx_docs_ws     ON documents(workspace_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_docs_status ON documents(status);
 CREATE INDEX IF NOT EXISTS idx_docs_hash   ON documents(workspace_id, sha256);
+CREATE TABLE IF NOT EXISTS users (
+    user_id       TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    disabled      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS memberships (
+    user_id      TEXT NOT NULL REFERENCES users(user_id),
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+    role         TEXT NOT NULL DEFAULT 'member',
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (user_id, workspace_id)
+);
 """
 
 DOC_FIELDS = {"status", "stage", "num_pages", "num_chunks", "error"}
@@ -68,6 +87,29 @@ def hash_key(raw_key: str) -> str:
     # API key DB mein plain text NAHI — sirf SHA-256. DB leak ho to bhi keys safe.
     # (Random 32-byte keys ke liye plain SHA-256 kaafi hai; passwords ke liye bcrypt/argon2 chahiye.)
     return hashlib.sha256(raw_key.encode()).hexdigest()
+
+
+def hash_password(password: str) -> str:
+    """Passwords chhote/guessable hote hain, isliye SHA-256 nahi: scrypt (slow + memory-hard, stdlib).
+    Format: scrypt$<salt hex>$<hash hex>. Har user ka random salt -> same password, alag hash."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algo, salt_hex, hash_hex = stored.split("$")
+    except ValueError:
+        return False
+    if algo != "scrypt":
+        return False
+    digest = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt_hex), n=2**14, r=8, p=1, dklen=32)
+    return secrets.compare_digest(digest.hex(), hash_hex)
+
+
+# Timing attack se bachav: user exist na kare tab bhi ek hash compute karo (dono cases same time)
+_DUMMY_HASH = hash_password("dummy-password-for-timing")
 
 
 class Database:
@@ -115,6 +157,42 @@ class Database:
         return self._exec("UPDATE api_keys SET revoked = 1 WHERE key_hash = ?",
                           (hash_key(raw_key),)).rowcount > 0
 
+    # ------------------------------------------------------------ users / memberships (Task 3)
+    def create_user(self, user_id: str, password: str) -> bool:
+        """False agar user pehle se hai."""
+        cur = self._exec("INSERT OR IGNORE INTO users VALUES (?, ?, ?, 0)",
+                         (user_id, hash_password(password), now_iso()))
+        return cur.rowcount > 0
+
+    def authenticate(self, user_id: str, password: str) -> bool:
+        row = self._one("SELECT password_hash, disabled FROM users WHERE user_id = ?", (user_id,))
+        ok = verify_password(password, row["password_hash"] if row else _DUMMY_HASH)
+        return bool(row) and ok and not row["disabled"]
+
+    def user_active(self, user_id: str) -> bool:
+        row = self._one("SELECT disabled FROM users WHERE user_id = ?", (user_id,))
+        return bool(row) and not row["disabled"]
+
+    def set_user_disabled(self, user_id: str, disabled: bool = True) -> None:
+        self._exec("UPDATE users SET disabled = ? WHERE user_id = ?", (int(disabled), user_id))
+
+    def add_member(self, user_id: str, workspace_id: str, role: str = "member") -> None:
+        self.ensure_workspace(workspace_id)
+        self._exec("INSERT OR REPLACE INTO memberships VALUES (?, ?, ?, ?)",
+                   (user_id, workspace_id, role, now_iso()))
+
+    def remove_member(self, user_id: str, workspace_id: str) -> bool:
+        return self._exec("DELETE FROM memberships WHERE user_id = ? AND workspace_id = ?",
+                          (user_id, workspace_id)).rowcount > 0
+
+    def is_member(self, user_id: str, workspace_id: str) -> bool:
+        return self._one("SELECT 1 FROM memberships WHERE user_id = ? AND workspace_id = ?",
+                         (user_id, workspace_id)) is not None
+
+    def workspaces_for_user(self, user_id: str) -> list[str]:
+        return [r["workspace_id"] for r in self._all(
+            "SELECT workspace_id FROM memberships WHERE user_id = ? ORDER BY workspace_id", (user_id,))]
+
     # ------------------------------------------------------------ documents (= jobs)
     def create_document(self, *, document_id: str, job_id: str, workspace_id: str,
                         filename: str, sha256: str) -> dict:
@@ -156,6 +234,13 @@ class Database:
 
     def delete_document(self, document_id: str) -> None:
         self._exec("DELETE FROM documents WHERE document_id = ?", (document_id,))
+
+    def completed_documents(self) -> list[dict]:
+        """Task 3 migration: naye index mein jo documents nahi hain unhe re-index karna hai."""
+        return self._all("SELECT * FROM documents WHERE status = 'completed' ORDER BY created_at")
+
+    def requeue_document(self, document_id: str) -> None:
+        self.update_document(document_id, status="queued", stage="queued", error=None)
 
     def unfinished_documents(self) -> list[dict]:
         """Restart recovery: jo jobs 'queued' ya 'processing' mein reh gayi thi."""

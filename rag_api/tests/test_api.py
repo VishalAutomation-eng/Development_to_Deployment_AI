@@ -1,89 +1,11 @@
 """End-to-end tests (Task 1 + Task 2). Offline: hash embedder + extractive LLM, temp DBs.
 Run:  pytest -q
 """
-import json
-import os
 import shutil
-import time
 import uuid
 
-import pytest
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
-
-ADMIN = "test-admin-token"
-
-
-@pytest.fixture(scope="session", autouse=True)
-def env(tmp_path_factory):
-    tmp = tmp_path_factory.mktemp("rag")
-    os.environ.update({
-        "RAG_EMBEDDING_PROVIDER": "hash",
-        "RAG_LLM_PROVIDER": "extractive",   # .env mein ollama_url ho tab bhi tests network na chhuein
-        "RAG_MILVUS_URI": str(tmp / "test_milvus.db"),
-        "RAG_SQLITE_PATH": str(tmp / "meta.db"),
-        "RAG_UPLOAD_DIR": str(tmp / "uploads"),
-        "RAG_ADMIN_TOKEN": ADMIN,
-    })
-    os.environ.pop("ANTHROPIC_API_KEY", None)
-    (tmp / "uploads").mkdir()
-
-
-@pytest.fixture
-def client():
-    from fastapi.testclient import TestClient
-    from app.main import app
-    with TestClient(app) as c:   # har test pe lifespan (startup/shutdown) chalta hai
-        yield c
-
-
-def new_key(client, ws):
-    r = client.post("/admin/keys", json={"workspace_id": ws},
-                    headers={"Authorization": f"Bearer {ADMIN}"})
-    assert r.status_code == 201, r.text
-    return {"Authorization": f"Bearer {r.json()['api_key']}"}
-
-
-def make_pdf(path, text: str):
-    c = canvas.Canvas(str(path), pagesize=A4)
-    c.drawString(72, 800, text)
-    c.save()
-    return path
-
-
-def wait_job(client, auth, job_id, timeout=30):
-    end = time.time() + timeout
-    while time.time() < end:
-        job = client.get(f"/jobs/{job_id}", headers=auth).json()
-        if job["status"] in ("completed", "failed"):
-            return job
-        time.sleep(0.05)
-    raise TimeoutError(job_id)
-
-
-def upload(client, auth, path, expect=202):
-    with open(path, "rb") as f:
-        r = client.post("/upload", headers=auth,
-                        files={"file": (path.name, f, "application/pdf")})
-    assert r.status_code == expect, r.text
-    return r.json()
-
-
-def chat(client, auth, q):
-    events = []
-    with client.stream("POST", "/chat", headers=auth, json={"question": q}) as r:
-        assert r.status_code == 200
-        ev = None
-        for line in r.iter_lines():
-            if line.startswith("event:"):
-                ev = line[6:].strip()
-            elif line.startswith("data:"):
-                events.append((ev, json.loads(line[5:].strip())))
-    return events
-
-
-def ws_name():
-    return "ws_" + uuid.uuid4().hex[:8]   # har test ka apna workspace -> tests independent
+from tests.helpers import (ADMIN, chat, make_pdf, new_key, upload, wait_job,  # noqa: F401
+                           ws_name)
 
 
 # ------------------------------------------------------------------ Task 1 behaviour
@@ -124,7 +46,9 @@ def test_auth_required(client):
     assert client.get("/documents").status_code == 401
     bad = {"Authorization": "Bearer rag_not_a_real_key"}
     assert client.post("/chat", headers=bad, json={"question": "q"}).status_code == 401
-    assert client.get("/health").status_code == 200        # public
+    health = client.get("/health")                          # public
+    assert health.status_code == 200
+    assert health.json()["retrieval_mode"] == "hybrid"
 
 
 def test_admin_token_required(client):

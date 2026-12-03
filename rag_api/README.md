@@ -1,4 +1,4 @@
-# RAG API (Task 1 + Task 2)
+# RAG API (Task 1 + Task 2 + Task 3)
 
 FastAPI + Milvus Lite + fastembed + Claude. PDF upload karo, background mein index hota hai,
 aur `/chat` pe SSE se streaming answer milta hai. Har workspace ka data alag rehta hai.
@@ -6,6 +6,9 @@ aur `/chat` pe SSE se streaming answer milta hai. Har workspace ka data alag reh
 - **Task 1:** baseline pipeline (upload, ingestion, streaming chat, workspace filter)
 - **Task 2:** evaluation harness: 50 sawaalon ka golden set, hit@5 + MRR, faithfulness + answer relevance
   (LLM-as-judge), aur `python eval.py`. [Neeche Task 2 section](#task-2-evaluation-harness) dekho.
+- **Task 3:** hybrid search (Milvus built-in BM25 + dense, RRF fusion), cross-encoder re-ranker (top-20 -> top-5),
+  dono multi-tenancy strategies (partition key vs collection-per-workspace) ka comparison, JWT + membership check,
+  aur isolation tests. [Neeche Task 3 section](#task-3-better-retrieval--real-isolation) dekho.
 - **Extra (hardening):** API key auth, SQLite mein persistent jobs + restart recovery, document list/delete,
   duplicate detection. Yeh Task 2 ka spec aane se pehle bana tha, aur [alag section](#extra-hardening-auth-persistent-jobs-document-management) mein hai.
 
@@ -34,7 +37,7 @@ python scripts/bulk_upload.py data/sample_pdfs/engineering --api-key $ENG
 python scripts/bulk_upload.py data/sample_pdfs/hr          --api-key $HR
 
 python scripts/chat_client.py "How many days of annual leave do I get?" --api-key $HR
-pytest -q                                    # 18 tests, offline (servers call nahi karte)
+pytest -q                                    # 40 tests, offline (servers call nahi karte)
 python eval.py                               # Task 2: score table
 ```
 
@@ -61,18 +64,24 @@ rag_api/
 │   │   ├── parser.py        PDF -> pages (pypdf)
 │   │   └── chunker.py       pages -> overlapping chunks
 │   ├── embeddings.py        text -> vector (fastembed / hash fake)
-│   ├── vectorstore.py       Milvus Lite: insert + workspace-filtered search
+│   ├── vectorstore.py       Milvus Lite: dense / BM25 / hybrid (RRF) search, 2 tenancy strategies
+│   ├── text.py              [Task 3] BM25 text normalization (stemming, stopwords)
+│   ├── reranker.py          [Task 3] cross-encoder re-ranker (fastembed ONNX)
+│   ├── retrieval.py         [Task 3] pipeline: hybrid search -> re-rank (chat + eval dono yahi use karte)
+│   ├── metrics.py           Prometheus metrics (chat, ingestion, retrieval stages)
 │   ├── jobs.py              IngestionQueue (async worker pool, restart recovery)
-│   ├── db.py                [Extra] SQLite: workspaces, api_keys, documents/jobs
-│   ├── auth.py              [Extra] Bearer API key -> workspace_id
+│   ├── db.py                SQLite: workspaces, api_keys, documents/jobs, users, memberships
+│   ├── auth.py              API key -> workspace, ya JWT + X-Workspace-ID + membership check
 │   ├── llm.py               Claude streaming (+ offline fallback)
 │   └── main.py              FastAPI routes, SSE
 ├── evaluation/              [Task 2] metrics.py (hit@k, MRR), judge.py (faithfulness, relevance)
 ├── eval.py                  [Task 2] ek command: index -> retrieve -> answer -> judge -> table
-├── scripts/                 sample PDFs, bulk upload, SSE chat client, create_api_key
-├── tests/                   end-to-end + chunker tests
+├── scripts/                 sample PDFs, bulk upload, SSE chat client, create_api_key,
+│                            [Task 3] eval_compare.py (before/after table), bench_tenancy.py
+├── tests/                   end-to-end, chunker, [Task 3] test_isolation.py, test_retrieval.py
 └── data/                    uploads/, milvus_rag.db, rag_meta.db (git ignored)
-    └── eval/golden_set.jsonl  [Task 2] 50 Q&A + source (results/ git ignored)
+    └── eval/golden_set.jsonl       [Task 2] 50 Q&A + source (results/ git ignored)
+        eval/golden_set_hard.jsonl  [Task 3] 40 mushkil sawaal: paraphrase + exact identifiers
 ```
 
 ---
@@ -313,6 +322,247 @@ Ek command saare steps chalata hai: index banana, golden set validate karna, ret
 - **Faithfulness 0.978:** judge ne 3 claims unsupported pakde, aur spot-check mein teeno sahi nikle. Model ne "you can start immediately without external services" jaisi baatein apni taraf se jodi thi jo documents mein nahi thi. Matlab metric halki hallucination bhi pakad raha hai.
 - **Answer relevance 1.000 suspicious hai.** Same model answer bhi deta hai aur judge bhi karta hai (self-judging bias), aur sawaal seedhe hain. Behtar hai ki judge alag model ho (`--judge-provider claude`), aur kuch "answer nahi pata" wale sawaal golden set mein daale jaayein.
 
+## Task 3: Better retrieval + real isolation
+
+**Done when** ka jawab, pehle hi:
+
+| Before → after | hit@1 | MRR@5 |
+|---|---|---|
+| Task 2 golden set (50 Q), dense → hybrid + re-rank | 0.860 → **1.000** | 0.923 → **1.000** |
+| Hard golden set (40 Q), dense → hybrid + re-rank (10 → 5) | 0.675 → **0.900** | 0.777 → **0.918** |
+
+Isolation: `tests/test_isolation.py` (15 tests) pass. Workspace A ka user B ka data har raaste se maangta hai
+aur fail hota hai. Mutation testing se check kiya ki ye tests asli bugs pakadte hain (neeche).
+
+```bash
+pytest -q tests/test_isolation.py tests/test_retrieval.py
+python scripts/eval_compare.py                                            # Task 2 set, saari configs
+python scripts/eval_compare.py --golden data/eval/golden_set_hard.jsonl   # hard set
+python scripts/eval_compare.py --full                                     # + LLM answers + judge
+python scripts/bench_tenancy.py                                           # tenancy strategies compare
+```
+
+### Step 1: Hybrid search: Milvus built-in BM25 + dense, RRF (`vectorstore.py`)
+
+Dense embeddings **meaning** samajhte hain ("vacation" ≈ "annual leave"), lekin exact cheezein miss karte hain:
+error codes, port numbers, naam, "422", "/docs". BM25 bilkul ulta hai. Dono chahiye.
+
+- **Milvus ka built-in BM25:** schema mein `Function(BM25)` hai jo `bm25_text` field se `sparse` vector khud
+  banata hai, insert pe bhi aur query pe bhi. Hum sirf text dete hain. Sparse index `SPARSE_INVERTED_INDEX`.
+- **Milvus Lite ki limit (test se pata chali):** `english` analyzer nahi hai (sirf `standard` tokenizer), aur
+  `stemmer` filter chupchaap ignore hota hai ("leaves" query "leave" se match nahi hui). Isliye `app/text.py`
+  BM25 field ke liye text khud normalize karta hai: lowercase, stopwords hatao, Snowball stemming
+  (`"Employees receive 24 days"` → `"employe receiv 24 day"`). Display wala `text` field alag rehta hai.
+  Milvus server pe `analyzer_params={"type": "english"}` se ye kaam Milvus khud kar sakta hai.
+- **Fusion = Reciprocal Rank Fusion** (Milvus `RRFRanker(k=60)`, `hybrid_search`):
+  `score(chunk) = Σ 1 / (60 + rank_in_list)`. Scores nahi, **ranks** jodte hain, kyunki cosine (0..1) aur
+  BM25 (0..∞) ke scale alag hain. **GenPedien Q6 ka fix:** round-robin (ek dense, ek BM25, ek dense...) dono
+  lists ko barabar maanta hai, chahe chunk ek list mein #1 ho aur doosri mein ho hi na. RRF mein jo chunk
+  **dono** lists mein upar hai, woh upar aata hai.
+- Har leg `candidate_k` (20) candidates laati hai, fusion ke baad top-k. **Dono legs mein same workspace
+  filter** hai. Ek leg bhi filter bhooli to data leak ho jaata, isliye mutation test isi ko todta hai (neeche).
+- Sirf stopwords wala sawaal ("what is the") → BM25 ke paas koi token nahi → dense pe fallback, error nahi.
+
+### Step 2: Cross-encoder re-ranker, top-20 → top-5 (`reranker.py`, `retrieval.py`)
+
+- **Bi-encoder** (embedding) question aur chunk ko alag-alag vector banata hai: fast, lekin dono ko kabhi
+  saath nahi padhta. **Cross-encoder** (question, chunk) pair ko **ek saath** padhta hai: zyada accurate,
+  lekin har pair pe model chalta hai, isliye sirf 20 candidates pe.
+- Model: `Xenova/ms-marco-MiniLM-L-6-v2` (80 MB ONNX, fastembed, CPU). Score ek logit hai (negative bhi
+  ho sakta hai), sirf ranking ke liye. Model Docker image mein bake hai.
+- `retrieval.py` mein ek hi `retrieve()` function hai jise `/chat` aur `eval.py` dono use karte hain. Isliye
+  eval ke numbers wahi hain jo users ko milte hain.
+
+### Step 3: Results (eval)
+
+**Task 2 golden set (50 sawaal)**, retrieval-only (`scripts/eval_compare.py`):
+
+| Config | hit@1 | hit@5 | MRR@5 |
+|---|---|---|---|
+| Task 2 baseline: dense | 0.860 | 1.000 | 0.923 |
+| BM25 only (no stemming) | 0.960 | 0.960 | 0.960 |
+| BM25 only (stemming) | 1.000 | 1.000 | 1.000 |
+| Hybrid: dense + BM25, RRF | 0.980 | 1.000 | 0.990 |
+| Dense + re-rank (20 → 5) | 1.000 | 1.000 | 1.000 |
+| **Hybrid + re-rank (20 → 5)** | **1.000** | **1.000** | **1.000** |
+
+Same set, LLM answers + judge ke saath (`--full`): faithfulness 0.975 → 0.988, answer relevance 1.000 → 1.000.
+Faithfulness ka +0.013 judge (khud ek LLM) ke noise ke andar hai. Ise improvement nahi maana.
+
+**Is set pe "BM25 only" bhi 1.000 hai: ye set saturate ho gaya hai.** Sawaal documents ke hi shabd use karte
+hain, isliye keyword match kaafi hai. Is set pe methods ke beech faisla nahi ho sakta. Isliye ek **hard set**
+(`data/eval/golden_set_hard.jsonl`, 40 sawaal) banaya. Uske rules results dekhne **se pehle** tay kiye:
+- `paraphrase` (30): user ki bhaasha, document ke keywords nahi ("money back for a doctor's bill" →
+  "reimbursed within 15 working days").
+- `identifier` (10): numbers/codes/naam, confusers ke saath ("60 dollar" → travel policy, jabki
+  resignation mein "60 days" bhi hai).
+
+**Hard set** (retrieval-only):
+
+| Config | hit@1 | hit@5 | MRR@5 | MRR identifier | MRR paraphrase |
+|---|---|---|---|---|---|
+| Task 2 baseline: dense | 0.675 | 0.925 | 0.777 | 0.658 | 0.817 |
+| BM25 only (no stemming) | 0.450 | 0.650 | 0.521 | 0.900 | 0.395 |
+| BM25 only (stemming) | 0.575 | 0.725 | 0.623 | 0.950 | 0.514 |
+| Hybrid: dense + BM25, RRF | 0.750 | 0.925 | 0.808 | 0.950 | 0.761 |
+| Dense + re-rank (20 → 5) | 0.900 | 0.925 | 0.912 | 1.000 | 0.883 |
+| Hybrid + re-rank (20 → 5) | 0.900 | 0.925 | 0.912 | 1.000 | 0.883 |
+| Dense + re-rank (10 → 5) | 0.875 | 0.900 | 0.887 | 0.900 | 0.883 |
+| **Hybrid + re-rank (10 → 5)** | **0.900** | **0.950** | **0.918** | **1.000** | **0.890** |
+
+Kya seekha:
+1. **Dense aur BM25 alag cheezon mein achhe hain.** Dense: paraphrase 0.817, identifiers 0.658. BM25 ulta:
+   identifiers 0.950, paraphrase 0.514. Stemming ne BM25 ko +0.10 MRR diya (Lite pe Python stemming ka fayda).
+2. **Akela hybrid RRF free lunch nahi hai.** Identifiers 0.658 → 0.950, lekin paraphrase 0.817 → 0.761 gira,
+   kyunki BM25 ki kharab ranking bhi fusion mein vote deti hai. Overall sirf +0.031.
+3. **Re-ranker sabse bada jump deta hai** (MRR 0.777 → 0.912, hit@1 0.675 → 0.900).
+4. **20 candidates pe hybrid aur dense barabar hain, 10 pe hybrid jeetta hai (0.918 vs 0.887).** Ek workspace
+   mein sirf ~25 chunks hain, to 20 candidates matlab lagbhag poora workspace, aur reranker ko sab mil jaata
+   hai. Asli corpus candidates se hazaar guna bada hota hai. Wahan "sahi chunk candidates mein pahuncha ya
+   nahi" first stage pe depend karta hai, aur wahan hybrid ka fayda hai. 10 candidates wala setup isi ka
+   chhota version hai.
+5. **3 sawaal kabhi top-5 mein nahi aaye** (h07 doctor's bill, h15 job title, h30 golden set). Evidence sahi
+   chunk mein hai (check kiya), ye asli retrieval misses hain. Jaise "money back for a doctor's bill" ko
+   reranker ne `parental_leave` se joda. Inhe chhupaya nahi.
+
+**Latency (honest):** hybrid search p50 ~40-90 ms. Re-ranker eval mein p50 **~1.2-1.5 s** dikha, lekin us waqt
+machine ka CPU doosre project ki wajah se 100% busy tha (Grafana se confirm). Is number pe bharosa mat karo.
+CPU free ho tab dobara naapo: `python scripts/eval_compare.py --golden data/eval/golden_set_hard.jsonl`.
+Production knobs: `RAG_CANDIDATE_K=10` (upar data ke hisaab se quality same, kaam aadha), chhota model
+(`jinaai/jina-reranker-v1-tiny-en`), ya GPU. Grafana dashboard mein "Retrieval latency by stage" panel
+(search vs rerank) yahi dikhata hai.
+
+### Step 4: Multi-tenancy: do strategies, compare (`vectorstore.py`, `scripts/bench_tenancy.py`)
+
+Dono same `VectorStore` interface ke peeche hain (`RAG_TENANCY`). Retrieval quality dono pe same hai (upar
+table ki aakhri row). Fark operations mein hai. `bench_tenancy.py`, 30 workspaces × 40 chunks, Milvus Lite:
+
+| Metric | partition_key | collection_per_workspace |
+|---|---|---|
+| Setup (create + insert) | 7.0 s | 39.8 s |
+| Dense search p50 / p95 | 63 / 85 ms | 8 / 13 ms |
+| Hybrid search p50 / p95 | 187 / 324 ms | 14 / 23 ms |
+| Offboard 1 workspace | 151 ms (delete by filter) | 58 ms (drop collection) |
+| BM25 cross-tenant influence | none observed | none (alag collection) |
+
+| | partition_key | collection_per_workspace |
+|---|---|---|
+| Isolation | Logical: har query ka filter + partition key | Physical: alag collection. Filter bhoolo tab bhi leak nahi |
+| Tenants kitne | Lakhon (partition key hash partitions mein baant-ta hai) | Hazaron tak. Milvus mein collections ki limit hai aur har ek ka memory/index overhead |
+| Naya tenant | Free | Collection + 2 indexes banana (~1.3 s yahan) |
+| Search | Filter ke saath shared index | Chhota, apna index: is benchmark mein ~10x tez |
+| Schema change / re-index | Ek baar | Har tenant ka alag |
+| Tenant delete | Delete + compaction | `drop_collection`: saaf, turant |
+
+**Decision:** default `partition_key`, kyunki bahut saare chhote workspaces aur sasta onboarding milta hai.
+Kuch bade ya regulated tenants ho (ya contract mein "data physically alag" ho) to unke liye
+`collection_per_workspace`. Search latency ka fark Lite pe naapa gaya hai, aur Milvus server ka query engine
+alag hai. Production cluster pe ye benchmark dobara chalao.
+
+**BM25 statistics side-channel:** BM25 ka IDF "ye shabd kitna common hai" corpus se nikalta hai. Agar
+partition_key mein stats poore collection ke hote, to tenant A apne scores dekh ke andaza laga sakta tha ki
+B ke documents mein kaunse shabd hain. Test: 50 doosre tenants ne 1000 "zebra" chunks daale, aur victim ka
+score **nahi badla**. Control: victim ke **apne** workspace mein daale to score badla (test sensitive hai).
+Milvus Lite pe leak nahi mila. Milvus server BM25 stats ko alag tareeke se rakhta hai, isliye production pe
+ye benchmark dobara chalana zaroori hai.
+
+### Step 5: JWT + membership check: GenPedien Q12 ka fix (`auth.py`, `db.py`)
+
+**Q12 ki galti:** token valid hai to jo workspace maango wo mil jaata tha. Authentication tha, authorization
+nahi. Ab do tarah ke callers hain:
+
+| | API key (`Bearer rag_...`) | JWT (`Bearer eyJ...` + `X-Workspace-ID`) |
+|---|---|---|
+| Kiske liye | Server-to-server, scripts | Asli users (ek user, kai workspaces) |
+| Workspace | Key se bandha (server derive karta hai) | Client maangta hai, **server membership check karta hai** |
+| Revoke | Key revoke (DB) | Membership hatao: **agli request se band** |
+
+JWT request pe server teen cheezein check karta hai:
+1. **Token asli:** HS256 signature, `exp/iat/iss/aud` required. Algorithm hum fix karte hain, isliye
+   `alg: none` aur dusra algorithm reject.
+2. **User active hai** (DB).
+3. **Membership** `(user, X-Workspace-ID)` DB mein, **har request pe**. Workspaces token ke andar nahi hain,
+   kyunki token 30 min valid hai. Andar hote to kisi ko workspace se hatane ke baad bhi 30 min tak access rehta.
+
+Chhote details jo interview mein poochhe jaate hain:
+- Non-member, non-existent, aur injected (`x" or ...`) workspace teeno pe **same 403 + same message**, taaki
+  koi workspace naam guess karke "kaun exist karta hai" pata na kar sake.
+- Galat password aur galat user pe **same 401**. User exist na kare tab bhi ek dummy hash compute hota hai,
+  isliye timing se bhi pata nahi chalta.
+- Passwords **scrypt** (salted, slow) mein. API keys ke liye SHA-256 theek hai (random 32 bytes), passwords ke
+  liye nahi.
+- `RAG_JWT_SECRET` 32+ characters, warna JWT chalta hi nahi. Khaali secret = JWT band, sirf API keys.
+- Login endpoint (`POST /auth/token`) seekhne ke liye hai. Production mein token SSO/IdP (Okta, Auth0,
+  Cognito) deta hai, aur API sirf verify + membership check karti hai.
+
+```bash
+A="Authorization: Bearer $RAG_ADMIN_TOKEN"
+curl -X POST localhost:8088/admin/users -H "$A" -H 'content-type: application/json' \
+     -d '{"user_id":"alice","password":"alice-pass-123"}'
+curl -X PUT  localhost:8088/admin/workspaces/hr/members/alice -H "$A"
+TOKEN=$(curl -s -X POST localhost:8088/auth/token -H 'content-type: application/json' \
+     -d '{"user_id":"alice","password":"alice-pass-123"}' | jq -r .access_token)
+curl localhost:8088/documents -H "Authorization: Bearer $TOKEN" -H "X-Workspace-ID: hr"          # 200
+curl localhost:8088/documents -H "Authorization: Bearer $TOKEN" -H "X-Workspace-ID: engineering" # 403
+```
+
+### Step 6: Isolation tests (`tests/test_isolation.py`)
+
+Main test `test_user_of_workspace_a_cannot_read_workspace_b`. Alice (sirf A ki member) B ka secret maangti hai:
+1. JWT + `X-Workspace-ID: B` → `/chat`, `/documents`, `/jobs` sab **403**, response mein secret nahi.
+2. Apne workspace ke context se B ke job/document IDs → **404**.
+3. Apne workspace mein secret ke exact shabd search kare (body mein `workspace_id: B` bhi daale) → B ka chunk
+   nahi aata. Alice ka apna document aata hai, jo saabit karta hai ki search chal raha hai.
+4. Apni API key + `X-Workspace-ID: B` → **403**.
+5. **Positive control:** Bob (B ka member) wahi secret dekh sakta hai. Bina iske "fail" ka matlab "search hi
+   toota hai" bhi ho sakta tha.
+
+Baaki tests: 9 tarah ke tampered tokens (bad signature, wrong secret, `alg: none`, expired, wrong aud/iss,
+missing exp, unknown user) → 401. Membership revoke → same token se turant 403. Disabled user → 401. Storage
+layer pe dono tenancy × teeno modes (dense/bm25/hybrid) = 6 combinations, jisme same text dono workspaces mein
+hai aur search apna hi lautata hai. Collection naam encoding injective hai (`a-b` ≠ `a_1b`).
+
+**Mutation testing** (tests sach mein bug pakadte hain?). Code ki copy mein security jaan-boojh ke todi:
+
+| Jaan-boojh ke dala bug | Result |
+|---|---|
+| Membership check hataya (Q12 bug wapas) | 3 tests fail ✅ |
+| Hybrid ki BM25 leg se workspace filter hataya | `partition_key` test fail ✅ (`collection_per_workspace` pass: physical isolation, defense in depth) |
+| JWT signature verification band | tampered-token test fail ✅ |
+
+### Step 7: Migration + deployment
+
+- Schema badla (`bm25_text` + `sparse`), isliye naya collection `rag_chunks_v2` bana. Startup pe
+  `reindex_missing()` SQLite ke `completed` documents dekhta hai. Jo naye index mein nahi hain, unki original
+  PDF se dobara queue mein daalta hai. Production deploy pe `re-indexing 2 documents into rag_chunks_v2` hua,
+  koi manual step nahi. Tenancy strategy badalne pe bhi yahi chalta hai.
+- Collection pe `rag.embedder` aur `rag.bm25` properties hain. Embedding model ya stemming setting badli to
+  app start hi nahi hota, purane index pe chupchaap kachra results nahi deta.
+- Naye env vars: `RAG_JWT_SECRET` (zaroori, JWT ke liye), `RAG_RETRIEVAL_MODE`, `RAG_RERANKER`,
+  `RAG_CANDIDATE_K`, `RAG_TENANCY`, `RAG_BM25_STEMMING`. `/health` active config dikhata hai.
+- Jenkins `.env` ko credential mein startup pe padhta hai, isliye `.env` badalne ke baad
+  `cd ci && docker compose restart jenkins`.
+
+### Interview talking points (Task 3)
+
+- **"Secure retrieval kaise?"** Teen layers. (1) Identity: API key ya JWT (fixed algorithm, exp/aud/iss).
+  (2) Authorization: workspace membership DB se, har request pe, aur token mein nahi taaki revoke turant ho.
+  (3) Storage: workspace filter server-side, **har** search leg pe (hybrid ki dono legs), strict validation ke
+  saath (injection nahi). Bade/regulated tenants ke liye physical isolation (alag collection). Tests positive
+  control ke saath, aur mutation testing se proof ki tests bug pakadte hain.
+- **"Why not FAISS?"** FAISS ek library hai, database nahi. Usme metadata filtering nahi (post-filter karo to
+  recall girta hai, aur bhoolo to doosre tenant ka data aata hai), multi-tenancy, deletes/updates, persistence,
+  BM25/hybrid search, ya replication kuch bhi nahi. Yahan ek `hybrid_search` call mein filter + BM25 + RRF
+  sab hai. FAISS tab theek hai jab single tenant, read-only index, aur max speed chahiye.
+- **"Hybrid kab madad karta hai?"** Data: identifiers pe BM25 (0.95 vs 0.66), paraphrase pe dense (0.82 vs
+  0.51). Akela RRF paraphrase pe thoda girata hai. Re-ranker ke saath dono ka fayda, aur jab corpus candidates
+  se bahut bada ho tab hybrid first stage ki recall badhata hai (10 candidates pe 0.918 vs 0.887).
+- **"Re-ranker ka cost?"** Har (query, chunk) pair pe model, isliye latency candidates ke saath badhti hai.
+  Knobs: candidate_k, chhota model, GPU. Stage-wise latency Grafana mein.
+- **"Eval saturate ho jaaye to?"** Pehla set saturate tha (BM25 bhi 1.0), isliye categories ke saath hard set
+  banaya, aur uske rules results dekhne se pehle tay kiye. Category-wise MRR batata hai kaunsa method kahan
+  jeetta hai. Average chhupa deta hai.
+
 ## Interview talking points (Mock 1 / Mock 3 Q1)
 
 - **"How do you evaluate RAG?"** Retrieval aur generation ko alag-alag measure karo. Retrieval: golden set pe hit@k aur MRR, jo free aur deterministic hain. Generation: LLM-as-judge se faithfulness (claim by claim, context ke against) aur answer relevance. Baseline numbers: hit@5 1.0, MRR 0.923, faithfulness 0.978. Chunk size 1000 se 300 karne pe MRR 0.923 se 1.0 ho gaya. Is tarah har change ka number se faisla hota hai. Judge pe pura bharosa mat karo: spot-check karo aur alag model se judge karwao.
@@ -325,9 +575,10 @@ Ek command saare steps chalata hai: index banana, golden set validate karna, ret
 - **"Chunk size kaise choose kiya?"** 1000/150 baseline hai. Ise evaluation set (recall@k) se tune karte hain, andaaze se nahi.
 - **"SSE vs WebSocket?"** Token streaming one-way hoti hai, isliye SSE simple hai: plain HTTP, proxies ke saath chalta hai, aur browser `EventSource` se auto-reconnect milta hai.
 
-## Next steps (Task 3+)
+## Next steps (Task 4+)
 
-Bada/real corpus + golden set (abhi retrieval saturate hai), "unanswerable" sawaal golden set mein,
-alag judge model, hybrid search (BM25 + vector), reranker,
+Bada/real corpus + golden set (hard set bhi chhota hai: 40 sawaal), "unanswerable" sawaal golden set mein,
+alag judge model, re-ranker latency CPU free hone pe dobara naapna / GPU, Milvus server pe tenancy benchmark
+aur BM25 stats test dobara, JWT ke liye asli IdP (OIDC/JWKS, RS256), roles (viewer vs editor),
 external queue (Redis + Arq/Celery) aur multi-process workers, Docker Compose with standalone Milvus + Postgres,
 rate limiting per API key, key rotation/listing endpoints.

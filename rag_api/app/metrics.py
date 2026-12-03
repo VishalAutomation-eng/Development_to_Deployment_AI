@@ -28,6 +28,13 @@ CHAT_DURATION = Histogram(
     buckets=(0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300),
 )
 
+RETRIEVAL_DURATION = Histogram(
+    "rag_retrieval_duration_seconds",
+    "Retrieval stages ka time (Task 3): search = embed + Milvus (dense/BM25/hybrid), rerank = cross-encoder",
+    ["stage"],
+    buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5),
+)
+
 INGESTION_JOBS = Counter(
     "rag_ingestion_jobs_total",
     "Background ingestion jobs by result",
