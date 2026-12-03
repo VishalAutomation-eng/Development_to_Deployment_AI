@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+data/uploads/
+data/milvus_rag.db/
+.env
+data/rag_meta.db*
+data/eval/.index/
+data/eval/results/

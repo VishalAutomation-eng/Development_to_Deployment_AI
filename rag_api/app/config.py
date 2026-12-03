@@ -1,0 +1,69 @@
+"""Saari settings ek jagah. Values .env file ya environment variables se override hoti hain.
+
+Example:  RAG_CHUNK_SIZE=800 uvicorn app.main:app
+"""
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import AliasChoices, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="RAG_", env_file=BASE_DIR / ".env", extra="ignore")
+
+    # --- Storage ---
+    upload_dir: Path = BASE_DIR / "data" / "uploads"
+    milvus_uri: str = str(BASE_DIR / "data" / "milvus_rag.db")  # Milvus Lite = local file
+    collection_name: str = "rag_chunks"
+    sqlite_path: str = str(BASE_DIR / "data" / "rag_meta.db")  # Task 2: jobs/docs/keys
+
+    # --- Auth (Task 2) ---
+    # Admin token se hi naye workspace API keys bante hain. Khaali = admin endpoint band.
+    admin_token: str = ""
+
+    # --- Chunking ---
+    chunk_size: int = 1000      # characters per chunk
+    chunk_overlap: int = 150    # characters shared between neighbouring chunks
+
+    # --- Embeddings ---
+    # "service"   = aapki GPU Embedding Service (POST {url}/embed)
+    # "fastembed" = local model (ONNX, no torch)
+    # "hash"      = fake, offline, tests ke liye
+    embedding_provider: str = "fastembed"
+    embedding_model: str = "BAAI/bge-small-en-v1.5"   # service mode mein service khud model batati hai
+    embedding_dim: int = 384
+    # Aapke .env wale naam (EMBEDDING_SERVICE_URL) bhi chalte hain, RAG_ prefix wale bhi
+    embedding_service_url: str = Field(
+        default="", validation_alias=AliasChoices("RAG_EMBEDDING_SERVICE_URL", "EMBEDDING_SERVICE_URL"))
+
+    # --- Retrieval ---
+    top_k: int = 5
+
+    # --- LLM ---
+    # "auto" = ollama_url set ho to Ollama/vLLM, warna Anthropic key ho to Claude, warna extractive.
+    # Explicit: "ollama" | "claude" | "extractive"
+    llm_provider: str = "auto"
+    llm_max_tokens: int = 4096
+    # Claude
+    llm_model: str = "claude-opus-5-5"
+    llm_effort: str = "low"     # RAG Q&A ke liye low effort kaafi + fast
+    # Self-hosted OpenAI-compatible server (vLLM / Ollama). Aapke .env ke naam bhi chalte hain.
+    ollama_url: str = Field(default="", validation_alias=AliasChoices("RAG_OLLAMA_URL", "ollama_url", "OLLAMA_URL"))
+    ollama_model: str = Field(default="gpt-oss:120b",
+                              validation_alias=AliasChoices("RAG_OLLAMA_MODEL", "ollama_model", "OLLAMA_MODEL"))
+    ollama_reasoning_effort: str = "low"   # gpt-oss reasoning: low | medium | high
+
+    # --- Background ingestion ---
+    ingestion_workers: int = 2
+    max_upload_mb: int = 25
+
+
+@lru_cache
+def get_settings() -> Settings:
+    s = Settings()
+    s.upload_dir.mkdir(parents=True, exist_ok=True)
+    Path(s.milvus_uri).parent.mkdir(parents=True, exist_ok=True)
+    return s
