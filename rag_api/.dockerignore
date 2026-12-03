@@ -1,0 +1,17 @@
+# Secrets kabhi image mein nahi jaane chahiye (image share/push hoti hai)
+.env
+
+# Local cheezein: image ko bada aur gandaa karti hain
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.git/
+.gitignore
+
+# Runtime data: ye /data volume mein rahega, image mein nahi
+data/uploads/
+data/milvus_rag.db/
+data/rag_meta.db*
+data/eval/.index/
+data/eval/results/
