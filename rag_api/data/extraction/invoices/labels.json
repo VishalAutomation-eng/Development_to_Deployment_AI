@@ -1,0 +1,392 @@
+{
+  "inv01": {
+    "vendor_gstin": "27AAFCS1234K1Z5",
+    "buyer_name": "Infotech Solutions LLP",
+    "due_date": "2026-04-04",
+    "discount": 0.0,
+    "tax_total": 1182.6,
+    "vendor_name": "Sharma Office Supplies Pvt. Ltd.",
+    "invoice_number": "SOS/2025-26/0147",
+    "invoice_date": "2026-03-05",
+    "currency": "INR",
+    "line_items": [
+      {
+        "description": "A4 Paper Ream 75 GSM",
+        "quantity": 10,
+        "unit_price": 285.0,
+        "amount": 2850.0
+      },
+      {
+        "description": "Stapler Heavy Duty",
+        "quantity": 4,
+        "unit_price": 450.0,
+        "amount": 1800.0
+      },
+      {
+        "description": "Whiteboard Marker (pack of 10)",
+        "quantity": 6,
+        "unit_price": 320.0,
+        "amount": 1920.0
+      }
+    ],
+    "subtotal": 6570.0,
+    "total": 7752.6
+  },
+  "inv02": {
+    "vendor_gstin": "29AAKCK4321P1Z8",
+    "buyer_name": "Northwind Retail Pvt Ltd",
+    "due_date": "2026-02-11",
+    "discount": 0.0,
+    "tax_total": 28413.0,
+    "vendor_name": "Kaveri Electronics",
+    "invoice_number": "KE-INV-2026-0091",
+    "invoice_date": "2026-01-12",
+    "currency": "INR",
+    "line_items": [
+      {
+        "description": "Laptop Dell Latitude 3540",
+        "quantity": 2,
+        "unit_price": 58500.0,
+        "amount": 117000.0
+      },
+      {
+        "description": "24 inch LED Monitor",
+        "quantity": 3,
+        "unit_price": 11200.0,
+        "amount": 33600.0
+      },
+      {
+        "description": "Wireless Keyboard Mouse Combo",
+        "quantity": 5,
+        "unit_price": 1450.0,
+        "amount": 7250.0
+      }
+    ],
+    "subtotal": 157850.0,
+    "total": 186263.0
+  },
+  "inv03": {
+    "vendor_gstin": null,
+    "buyer_name": "Harbor & Pine Coffee Co.",
+    "due_date": "2026-04-03",
+    "discount": 319.0,
+    "tax_total": 254.8,
+    "vendor_name": "Brightline Design Studio LLC",
+    "invoice_number": "INV-3318",
+    "invoice_date": "2026-03-04",
+    "currency": "USD",
+    "line_items": [
+      {
+        "description": "Logo redesign",
+        "quantity": 1,
+        "unit_price": 1800.0,
+        "amount": 1800.0
+      },
+      {
+        "description": "Brand guidelines (hours)",
+        "quantity": 12,
+        "unit_price": 95.0,
+        "amount": 1140.0
+      },
+      {
+        "description": "Business card layout",
+        "quantity": 1,
+        "unit_price": 250.0,
+        "amount": 250.0
+      }
+    ],
+    "subtotal": 3190.0,
+    "total": 3125.8
+  },
+  "inv04": {
+    "vendor_gstin": "07AAJFA7788Q1Z3",
+    "buyer_name": "Meridian Tech Park",
+    "due_date": null,
+    "discount": 0.0,
+    "tax_total": 6247.5,
+    "vendor_name": "Annapurna Catering Services",
+    "invoice_number": "ACS/0326/112",
+    "invoice_date": "2026-03-31",
+    "currency": "INR",
+    "line_items": [
+      {
+        "description": "Veg lunch box",
+        "quantity": 120,
+        "unit_price": 140.0,
+        "amount": 16800.0
+      },
+      {
+        "description": "Non-veg lunch box",
+        "quantity": 80,
+        "unit_price": 180.0,
+        "amount": 14400.0
+      },
+      {
+        "description": "Breakfast combo",
+        "quantity": 60,
+        "unit_price": 90.0,
+        "amount": 5400.0
+      },
+      {
+        "description": "Evening snacks",
+        "quantity": 150,
+        "unit_price": 45.0,
+        "amount": 6750.0
+      },
+      {
+        "description": "Tea and coffee (litres)",
+        "quantity": 40,
+        "unit_price": 220.0,
+        "amount": 8800.0
+      },
+      {
+        "description": "Fruit platter",
+        "quantity": 25,
+        "unit_price": 350.0,
+        "amount": 8750.0
+      },
+      {
+        "description": "Dessert cups",
+        "quantity": 100,
+        "unit_price": 60.0,
+        "amount": 6000.0
+      },
+      {
+        "description": "Mineral water 1L",
+        "quantity": 300,
+        "unit_price": 20.0,
+        "amount": 6000.0
+      },
+      {
+        "description": "Buttermilk",
+        "quantity": 200,
+        "unit_price": 25.0,
+        "amount": 5000.0
+      },
+      {
+        "description": "Special thali (Friday)",
+        "quantity": 75,
+        "unit_price": 250.0,
+        "amount": 18750.0
+      },
+      {
+        "description": "Salad bowl",
+        "quantity": 50,
+        "unit_price": 110.0,
+        "amount": 5500.0
+      },
+      {
+        "description": "Fresh juice (litres)",
+        "quantity": 30,
+        "unit_price": 160.0,
+        "amount": 4800.0
+      },
+      {
+        "description": "Live counter charges",
+        "quantity": 4,
+        "unit_price": 3500.0,
+        "amount": 14000.0
+      },
+      {
+        "description": "Disposable cutlery sets",
+        "quantity": 500,
+        "unit_price": 8.0,
+        "amount": 4000.0
+      }
+    ],
+    "subtotal": 124950.0,
+    "total": 131197.5
+  },
+  "inv05": {
+    "vendor_gstin": "24AADFM3456H1Z9",
+    "buyer_name": "Zenith Hospitals Ltd",
+    "due_date": "2026-03-20",
+    "discount": 0.0,
+    "tax_total": 5208.0,
+    "vendor_name": "MedEquip Traders",
+    "invoice_number": "ME/2026/0458",
+    "invoice_date": "2026-02-18",
+    "currency": "INR",
+    "line_items": [
+      {
+        "description": "Pulse Oximeter",
+        "quantity": 20,
+        "unit_price": 1250.0,
+        "amount": 25000.0
+      },
+      {
+        "description": "Digital BP Monitor",
+        "quantity": 8,
+        "unit_price": 2300.0,
+        "amount": 18400.0
+      }
+    ],
+    "subtotal": 43400.0,
+    "total": 48608.0
+  },
+  "inv06": {
+    "vendor_gstin": "33AAHFG2468L1Z6",
+    "buyer_name": "Ananya Iyer",
+    "due_date": "2026-03-06",
+    "discount": 0.0,
+    "tax_total": 39600.0,
+    "vendor_name": "Greenleaf Interiors",
+    "invoice_number": "GLI-2026-017",
+    "invoice_date": "2026-02-20",
+    "currency": "INR",
+    "line_items": [
+      {
+        "description": "Modular wardrobe",
+        "quantity": 1,
+        "unit_price": 85000.0,
+        "amount": 85000.0
+      },
+      {
+        "description": "Kitchen cabinets",
+        "quantity": 1,
+        "unit_price": 120000.0,
+        "amount": 120000.0
+      },
+      {
+        "description": "Installation",
+        "quantity": 1,
+        "unit_price": 15000.0,
+        "amount": 15000.0
+      }
+    ],
+    "subtotal": 220000.0,
+    "total": 259600.0
+  },
+  "inv07": {
+    "vendor_gstin": "19AAPFR9090D1Z1",
+    "buyer_name": "Bengal Book Fair Committee",
+    "due_date": null,
+    "discount": 0.0,
+    "tax_total": 5364.0,
+    "vendor_name": "Rapid Print House",
+    "invoice_number": "RPH/1123",
+    "invoice_date": "2026-01-07",
+    "currency": "INR",
+    "line_items": [
+      {
+        "description": "Flyers A5 (colour)",
+        "quantity": 5000,
+        "unit_price": 2.4,
+        "amount": 12000.0
+      },
+      {
+        "description": "Posters A2",
+        "quantity": 200,
+        "unit_price": 35.0,
+        "amount": 7000.0
+      },
+      {
+        "description": "Vinyl banners 6x3 ft",
+        "quantity": 6,
+        "unit_price": 1800.0,
+        "amount": 10800.0
+      }
+    ],
+    "subtotal": 29800.0,
+    "total": 35264.0
+  },
+  "inv08": {
+    "vendor_gstin": null,
+    "buyer_name": "Patel Engineering Works",
+    "due_date": "2026-03-17",
+    "discount": 0.0,
+    "tax_total": 1245.83,
+    "vendor_name": "Müller Maschinenbau GmbH",
+    "invoice_number": "RE-2026-0215",
+    "invoice_date": "2026-02-15",
+    "currency": "EUR",
+    "line_items": [
+      {
+        "description": "Spindle bearing SKF 7210",
+        "quantity": 4,
+        "unit_price": 1234.5,
+        "amount": 4938.0
+      },
+      {
+        "description": "Hydraulic seal kit",
+        "quantity": 10,
+        "unit_price": 89.9,
+        "amount": 899.0
+      },
+      {
+        "description": "Technician visit (hours)",
+        "quantity": 6,
+        "unit_price": 120.0,
+        "amount": 720.0
+      }
+    ],
+    "subtotal": 6557.0,
+    "total": 7802.83
+  },
+  "inv09": {
+    "vendor_gstin": "36AAICC7531N1Z7",
+    "buyer_name": "Deccan Logistics Pvt. Ltd.",
+    "due_date": "2026-03-30",
+    "discount": 11210.0,
+    "tax_total": 38338.2,
+    "vendor_name": "CodeCraft Consulting",
+    "invoice_number": "CC/25-26/088",
+    "invoice_date": "2026-02-28",
+    "currency": "INR",
+    "line_items": [
+      {
+        "description": "Backend development",
+        "quantity": 120,
+        "unit_price": 1500.0,
+        "amount": 180000.0
+      },
+      {
+        "description": "Code review",
+        "quantity": 16,
+        "unit_price": 1200.0,
+        "amount": 19200.0
+      },
+      {
+        "description": "Cloud setup (fixed fee)",
+        "quantity": 1,
+        "unit_price": 25000.0,
+        "amount": 25000.0
+      }
+    ],
+    "subtotal": 224200.0,
+    "total": 251328.2
+  },
+  "inv10": {
+    "vendor_gstin": null,
+    "buyer_name": null,
+    "due_date": null,
+    "discount": 0.0,
+    "tax_total": 13.75,
+    "vendor_name": "Chai Point Cafe",
+    "invoice_number": "4471",
+    "invoice_date": "2026-03-03",
+    "currency": "INR",
+    "line_items": [
+      {
+        "description": "Masala Chai",
+        "quantity": 2,
+        "unit_price": 40.0,
+        "amount": 80.0
+      },
+      {
+        "description": "Veg Sandwich",
+        "quantity": 1,
+        "unit_price": 120.0,
+        "amount": 120.0
+      },
+      {
+        "description": "Samosa",
+        "quantity": 3,
+        "unit_price": 25.0,
+        "amount": 75.0
+      }
+    ],
+    "subtotal": 275.0,
+    "total": 288.75
+  }
+}

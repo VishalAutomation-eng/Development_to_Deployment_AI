@@ -1,4 +1,4 @@
-"""FastAPI app: auth + persistent jobs + document management + hybrid retrieval (Task 3).
+"""FastAPI app: auth + jobs + documents + hybrid retrieval (Task 3) + structured extraction (Task 4).
 
   POST   /admin/keys                                   (admin) workspace ke liye naya API key
   POST   /admin/users                                  (admin) naya user (JWT login ke liye)
@@ -13,6 +13,8 @@
   GET    /documents/{id}
   DELETE /documents/{id}        chunks (Milvus) + file + row hatao
   POST   /chat                  SSE stream (hybrid search -> re-rank -> LLM)
+  POST   /extract               PDF -> structured JSON (Task 4: invoice), retry + fallback
+  POST   /documents/{id}/extract  uploaded document se extraction (apne workspace ka hi)
   GET    /health                (public)
 
 Auth: `Bearer rag_...` (API key, ek workspace) YA `Bearer <JWT>` + `X-Workspace-ID` (membership check).
@@ -31,7 +33,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import anthropic
-from fastapi import (Depends, FastAPI, File, HTTPException, Path, Query, Request, Response,
+from fastapi import (Depends, FastAPI, File, Form, HTTPException, Path, Query, Request, Response,
                      UploadFile, status)
 from fastapi.responses import StreamingResponse
 from prometheus_fastapi_instrumentator import Instrumentator
@@ -40,9 +42,13 @@ from .auth import Principal, current_principal, current_workspace, issue_token, 
 from .config import get_settings
 from .db import Database, get_db
 from .embeddings import get_embedder
+from .extraction import ExtractionResult, get_extractor
+from .extraction.pdftext import pdf_text
+from .extraction.schemas import DOC_TYPES
 from .jobs import IngestionQueue, upload_path
 from .llm import get_llm
-from .metrics import CHAT_DURATION, CHAT_REQUESTS, CHAT_TIME_TO_FIRST_TOKEN
+from .metrics import (CHAT_DURATION, CHAT_REQUESTS, CHAT_TIME_TO_FIRST_TOKEN, EXTRACTION_ATTEMPTS,
+                      EXTRACTION_DURATION, EXTRACTIONS)
 from .reranker import get_reranker
 from .retrieval import retrieve
 from .schemas import (WORKSPACE_PATTERN, ChatRequest, CreateKeyRequest, CreateKeyResponse,
@@ -89,7 +95,7 @@ def reindex_missing() -> int:
     return n
 
 
-app = FastAPI(title="RAG API", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="RAG API", version="0.4.0", lifespan=lifespan)
 
 # Prometheus: har endpoint ka request count / status / latency -> GET /metrics
 # /health ko gin'na nahi (Docker har 30s ping karta hai, graphs mein noise).
@@ -104,6 +110,19 @@ def _owned_doc(db: Database, ws: str, *, document_id: str | None = None,
     if doc is None or doc["workspace_id"] != ws:
         raise HTTPException(404, "Not found")
     return doc
+
+
+async def read_pdf_upload(file: UploadFile) -> bytes:
+    """Extension + size + magic bytes. /upload aur /extract dono yahi use karte hain."""
+    s = get_settings()
+    if not (file.filename or "").lower().endswith(".pdf"):
+        raise HTTPException(415, "Sirf PDF files allowed hain")
+    data = await file.read()
+    if len(data) > s.max_upload_mb * 1024 * 1024:
+        raise HTTPException(413, f"File {s.max_upload_mb} MB se badi hai")
+    if not data.startswith(b"%PDF"):
+        raise HTTPException(415, "File valid PDF nahi hai (magic bytes mismatch)")
+    return data
 
 
 # ---------------------------------------------------------------- admin / identity
@@ -168,16 +187,8 @@ async def upload(
     file: UploadFile = File(..., description="PDF file"),
     ws: str = Depends(current_workspace),
 ) -> UploadResponse:
-    s = get_settings()
     db = get_db()
-    if not (file.filename or "").lower().endswith(".pdf"):
-        raise HTTPException(415, "Sirf PDF files allowed hain")
-
-    data = await file.read()
-    if len(data) > s.max_upload_mb * 1024 * 1024:
-        raise HTTPException(413, f"File {s.max_upload_mb} MB se badi hai")
-    if not data.startswith(b"%PDF"):
-        raise HTTPException(415, "File valid PDF nahi hai (magic bytes mismatch)")
+    data = await read_pdf_upload(file)
 
     # Dedup: same workspace mein same content dobara upload -> purana document lautao.
     # Retry karne wale clients (network timeout ke baad) ke liye upload idempotent ban jaata hai.
@@ -239,6 +250,48 @@ async def delete_document(document_id: str, ws: str = Depends(current_workspace)
                             workspace_id=ws, document_id=document_id)
     upload_path(document_id).unlink(missing_ok=True)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------------------------------------------------------------- structured extraction (Task 4)
+_DOC_TYPE = f"^({'|'.join(DOC_TYPES)})$"
+
+
+async def run_extraction(src: bytes | str, doc_type: str) -> ExtractionResult:
+    started = time.perf_counter()
+    try:
+        text = await asyncio.to_thread(pdf_text, src)
+    except Exception as e:
+        raise HTTPException(422, f"PDF padh nahi paaye: {type(e).__name__}")
+    if not text.strip():
+        # scanned PDF: text layer nahi. LLM ko khaali text dena = hallucination ka nyota.
+        raise HTTPException(422, "PDF mein text nahi mila (scanned image?). OCR abhi support nahi hai.")
+    res = await get_extractor().extract(text, doc_type)
+    EXTRACTIONS.labels(doc_type, res.status).inc()
+    EXTRACTION_ATTEMPTS.observe(len(res.attempts))
+    EXTRACTION_DURATION.observe(time.perf_counter() - started)
+    log.info("extraction doc_type=%s status=%s attempts=%d", doc_type, res.status, len(res.attempts))
+    return res
+
+
+@app.post("/extract", response_model=ExtractionResult, tags=["extraction"])
+async def extract(
+    file: UploadFile = File(..., description="PDF file"),
+    doc_type: str = Form("invoice", pattern=_DOC_TYPE),
+    ws: str = Depends(current_workspace),
+) -> ExtractionResult:
+    """PDF -> validated JSON. Hamesha 200 + `status`: ok | ok_after_retry | needs_review | fallback | failed.
+    (Extraction "fail" hona bhi ek valid jawab hai: client status dekh ke human review mein bheje.)"""
+    return await run_extraction(await read_pdf_upload(file), doc_type)
+
+
+@app.post("/documents/{document_id}/extract", response_model=ExtractionResult, tags=["extraction"])
+async def extract_document(document_id: str, doc_type: str = Query("invoice", pattern=_DOC_TYPE),
+                           ws: str = Depends(current_workspace)) -> ExtractionResult:
+    _owned_doc(get_db(), ws, document_id=document_id)      # dusre workspace ka -> 404
+    path = upload_path(document_id)
+    if not path.exists():
+        raise HTTPException(404, "Original file not found")
+    return await run_extraction(str(path), doc_type)
 
 
 # ---------------------------------------------------------------- chat (SSE)

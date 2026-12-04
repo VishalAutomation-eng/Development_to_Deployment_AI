@@ -1,4 +1,4 @@
-# RAG API (Task 1 + Task 2 + Task 3)
+# RAG API (Task 1 + Task 2 + Task 3 + Task 4)
 
 FastAPI + Milvus Lite + fastembed + Claude. PDF upload karo, background mein index hota hai,
 aur `/chat` pe SSE se streaming answer milta hai. Har workspace ka data alag rehta hai.
@@ -9,6 +9,8 @@ aur `/chat` pe SSE se streaming answer milta hai. Har workspace ka data alag reh
 - **Task 3:** hybrid search (Milvus built-in BM25 + dense, RRF fusion), cross-encoder re-ranker (top-20 -> top-5),
   dono multi-tenancy strategies (partition key vs collection-per-workspace) ka comparison, JWT + membership check,
   aur isolation tests. [Neeche Task 3 section](#task-3-better-retrieval--real-isolation) dekho.
+- **Task 4:** structured extraction: invoice PDF -> Pydantic JSON, validation fail pe error ke saath retry,
+  aakhri fallback regex. 10 invoices pe field-level accuracy. [Neeche Task 4 section](#task-4-structured-extraction-invoices) dekho.
 - **Extra (hardening):** API key auth, SQLite mein persistent jobs + restart recovery, document list/delete,
   duplicate detection. Yeh Task 2 ka spec aane se pehle bana tha, aur [alag section](#extra-hardening-auth-persistent-jobs-document-management) mein hai.
 
@@ -37,7 +39,7 @@ python scripts/bulk_upload.py data/sample_pdfs/engineering --api-key $ENG
 python scripts/bulk_upload.py data/sample_pdfs/hr          --api-key $HR
 
 python scripts/chat_client.py "How many days of annual leave do I get?" --api-key $HR
-pytest -q                                    # 40 tests, offline (servers call nahi karte)
+pytest -q                                    # 56 tests, offline (servers call nahi karte)
 python eval.py                               # Task 2: score table
 ```
 
@@ -68,20 +70,26 @@ rag_api/
 │   ├── text.py              [Task 3] BM25 text normalization (stemming, stopwords)
 │   ├── reranker.py          [Task 3] cross-encoder re-ranker (fastembed ONNX)
 │   ├── retrieval.py         [Task 3] pipeline: hybrid search -> re-rank (chat + eval dono yahi use karte)
-│   ├── metrics.py           Prometheus metrics (chat, ingestion, retrieval stages)
+│   ├── extraction/          [Task 4] schemas.py (Invoice + business rules), extractor.py (retry loop),
+│   │                        client.py (guided JSON), fallback.py (regex), pdftext.py (layout text)
+│   ├── metrics.py           Prometheus metrics (chat, ingestion, retrieval stages, extraction)
 │   ├── jobs.py              IngestionQueue (async worker pool, restart recovery)
 │   ├── db.py                SQLite: workspaces, api_keys, documents/jobs, users, memberships
 │   ├── auth.py              API key -> workspace, ya JWT + X-Workspace-ID + membership check
 │   ├── llm.py               Claude streaming (+ offline fallback)
 │   └── main.py              FastAPI routes, SSE
-├── evaluation/              [Task 2] metrics.py (hit@k, MRR), judge.py (faithfulness, relevance)
+├── evaluation/              [Task 2] metrics.py (hit@k, MRR), judge.py (faithfulness, relevance),
+│                            [Task 4] extraction_metrics.py (field-by-field scoring)
 ├── eval.py                  [Task 2] ek command: index -> retrieve -> answer -> judge -> table
 ├── scripts/                 sample PDFs, bulk upload, SSE chat client, create_api_key,
-│                            [Task 3] eval_compare.py (before/after table), bench_tenancy.py
-├── tests/                   end-to-end, chunker, [Task 3] test_isolation.py, test_retrieval.py
+│                            [Task 3] eval_compare.py (before/after table), bench_tenancy.py,
+│                            [Task 4] generate_invoices.py, eval_extraction.py
+├── tests/                   end-to-end, chunker, [Task 3] test_isolation.py, test_retrieval.py,
+│                            [Task 4] test_extraction.py
 └── data/                    uploads/, milvus_rag.db, rag_meta.db (git ignored)
     └── eval/golden_set.jsonl       [Task 2] 50 Q&A + source (results/ git ignored)
         eval/golden_set_hard.jsonl  [Task 3] 40 mushkil sawaal: paraphrase + exact identifiers
+        extraction/invoices/        [Task 4] 10 invoice PDFs + labels.json (ground truth)
 ```
 
 ---
@@ -563,6 +571,152 @@ hai aur search apna hi lautata hai. Collection naam encoding injective hai (`a-b
   banaya, aur uske rules results dekhne se pehle tay kiye. Category-wise MRR batata hai kaunsa method kahan
   jeetta hai. Average chhupa deta hai.
 
+## Task 4: Structured extraction (invoices)
+
+**Done when** ka jawab, pehle hi: 10 invoices pe **10/10 valid JSON**, **field accuracy 100%** (110/110 header
+fields, 41/41 line items), aur jis document ki apni arithmetic galat thi wo sahi se **`needs_review`** flag hua.
+Pehle run mein 98.2% tha (2 galti, neeche). Server down hone par regex fallback ne 4 core fields 40/40 nikale.
+
+```bash
+python scripts/generate_invoices.py           # 10 PDFs + labels.json (ek baar)
+python scripts/eval_extraction.py             # accuracy table (~30 s, gpt-oss:120b)
+pytest -q tests/test_extraction.py            # retry/fallback ke saare raaste, offline
+curl -F file=@data/extraction/invoices/inv06.pdf localhost:8088/extract -H "Authorization: Bearer $KEY"
+```
+
+### Step 1: Schema = contract (`app/extraction/schemas.py`)
+
+`Invoice`: vendor_name, vendor_gstin, buyer_name, invoice_number, invoice_date, due_date, currency,
+line_items[description, quantity, unit_price, amount], subtotal, discount, tax_total, total.
+
+Validation do level pe:
+
+| Level | Kya check | Fail ho to |
+|---|---|---|
+| Schema (Pydantic) | types, required, ISO date, GSTIN format (15 chars), 3-letter currency, `extra="forbid"` (model apni taraf se field na jode) | error ke saath retry |
+| Business rules (`invoice_rules`) | qty × rate = amount, items ka jod = subtotal, subtotal − discount + tax = total, due ≥ invoice date | retry; phir bhi fail = `needs_review` |
+
+**Business rules kyun?** Guided decoding syntax pakka karta hai, meaning nahi. Model "5,847" ko "5,487"
+padh le to JSON bilkul valid hai, sirf arithmetic batati hai ki kuch galat hai. Tolerance sirf rounding ke
+liye hai (1 unit ya 0.01%). Pehle 0.5% rakha tha: 35,264 pe 176 ki chhoot, aur inv07 ki 100 ki galti
+chhup gayi. Ye test se pakda gaya.
+
+Field descriptions schema mein hain (`"Seller that ISSUED the invoice (not the buyer)"`), aur schema poora
+prompt mein jaata hai. Naya document type = ek schema + rules function + `DOC_TYPES` entry.
+
+### Step 2: Retry with errors, phir fallback (`app/extraction/extractor.py`)
+
+```
+attempt 1 (reasoning low)  -> JSON parse -> Pydantic -> business rules
+   fail: model ka galat output + exact errors wapas ("vendor_gstin: GSTIN must be 15 characters...
+         (got "27AAFCS1234K")"), "poora JSON dobara do"
+attempt 2 (low)            -> ...
+attempt 3 (medium)         -> escalation: aakhri baar zyada sochne do
+sab fail:
+   schema-valid tha, rules fail  -> needs_review (data + errors). Document khud galat ho sakta hai.
+   kuch valid nahi               -> regex fallback (invoice no, date, GSTIN, total) -> fallback / failed
+```
+
+| Status | Matlab | Client kya kare |
+|---|---|---|
+| `ok` / `ok_after_retry` | Valid + rules pass | Seedha use karo |
+| `needs_review` | Valid, lekin arithmetic match nahi | Insaan dekhe (aksar vendor ki galti) |
+| `fallback` | LLM se valid kuch nahi; regex ke 4 fields | Insaan bhare; LLM server check karo |
+| `failed` | Kuch nahi mila | Manual |
+
+Design decisions:
+- **Error feedback field ke naam ke saath.** "Invalid" bolne se model andaza lagata hai; `invoice_date: Input
+  should be a valid date (got "05/03/2026")` se seedha theek karta hai.
+- **Early stop:** retry ke baad bhi *exactly wahi* rule error = model apni reading pe tika hai, galti
+  document ki hai. Teesra (medium effort, sabse mehenga) call nahi hota. inv07 pe 3 se 2 attempts.
+- **Printed value kabhi "theek" nahi karte.** inv07 ka total galat chhapa hai; hum wahi lautate hain + flag.
+  Chupchaap 35,164 kar dena accounting mein sabse khatarnak result hota (Tax India Q2 jaisa case).
+- **LLM error (network/5xx) pe feedback nahi**, seedha agla attempt. Sab attempts fail → regex.
+- **PDF text layout ke saath** (`pypdf extraction_mode="layout"`): table columns aur "label: value" ek line pe
+  rehte hain. RAG wala parser saari whitespace mita deta hai, jo chunking ke liye theek hai, extraction ke liye nahi.
+- Text mein PDF ke instructions ignore karne ka rule (prompt injection), aur text na ho (scanned PDF) to 422.
+  LLM ko khaali text dena = hallucination.
+
+### Step 3: 10 sample invoices (`scripts/generate_invoices.py`)
+
+Har ek asli-duniya ki ek mushkil (ground truth = jo document par chhapa hai):
+
+| Doc | Mushkil |
+|---|---|
+| inv01 | GST invoice, `05/03/2026` (DD/MM), buyer ka GSTIN bhi chhapa: kaunsa vendor ka? |
+| inv02 | IGST, `12-Jan-2026`, lakh grouping `1,86,263.00` |
+| inv03 | US: `March 4, 2026`, USD, 10% discount + 8.875% sales tax, GSTIN nahi |
+| inv04 | 2 pages, 14 line items, totals doosre page pe |
+| inv05 | "BILL TO" (buyer) sabse upar bade font mein, vendor footer mein chhota; buyer GSTIN pehle |
+| inv06 | Advance received + Balance due: total ≠ balance due; amount in words |
+| inv07 | **Document khud galat**: printed total 100 zyada → `needs_review` expected |
+| inv08 | Germany: EUR, `1.234,50`, `15.02.2026`, VAT ID (GSTIN nahi!) |
+| inv09 | Hours × rate, fixed-fee line bina qty (→ qty 1), 5% discount, `GST @ 18%` |
+| inv10 | Cafe receipt: "Bill No", `2 x Masala Chai @ 40.00 = 80.00`, buyer nahi |
+
+### Step 4: Accuracy (`scripts/eval_extraction.py`, `evaluation/extraction_metrics.py`)
+
+Scoring rules results dekhne se pehle tay kiye: names case/punctuation-insensitive (lekin shabd alag =
+galat), invoice no/GSTIN/date exact, amounts ±0.01, **label null + model ne bhara = galat** (hallucination),
+line item tab sahi jab chaaron fields sahi.
+
+| Run | Valid JSON | Field accuracy | Line items | Docs 100% sahi | Status sahi |
+|---|---|---|---|---|---|
+| v1 (pehla run) | 10/10 | 108/110 = **98.2%** | 41/41 | 8/10 | 10/10 |
+| v2 (name-only fix + early stop) | 10/10 | 110/110 = **100%** | 41/41 | 10/10 | 10/10 |
+
+gpt-oss:120b, guided JSON, layout text, p50 ~2.8 s per invoice.
+
+**v1 ki 2 galti (manual review se):** inv04 aur inv07 mein `buyer_name` ke saath address bhi aa gaya
+("Meridian Tech Park, Gurugram Sector 44", "Bengal Book Fair Committee, Salt Lake, Kolkata"): naam aur
+address ek line pe the. Fix: schema description +
+guide mein "name only, without address". **Imaandari wali baat:** ye fix inhi 10 documents ko dekh ke kiya,
+held-out set nahi hai. Isliye v1 ka 98.2% bhi report kiya hai. Asli number naye documents pe naapna padega.
+
+**Manual review** (comparator ke alawa haath se dekha, `data/extraction/results/*.json`):
+inv01 vendor ka GSTIN (buyer ka nahi) ✓ · inv06 total 2,59,600 (balance due 1,59,600 nahi) ✓ ·
+inv07 total 35,264 as printed + error message ✓ · inv08 GSTIN null (VAT ID nahi uthaya) ✓ ·
+inv09 fixed fee qty 1, unit_price 25,000 ✓ · inv10 buyer null, GSTIN null ✓ · inv04 14/14 items, due null ✓.
+
+**Ablations (sab 10/10, 100%):**
+
+| Setting | Field accuracy | Retries |
+|---|---|---|
+| guided JSON + layout (default) | 100% | 1 (inv07, early stop) |
+| bina retry (`--max-attempts 1`) | 100% | 0 |
+| bina guided decoding (`--no-guided`) | 100% | 1 |
+| plain text, bina layout (`--text-mode plain`) | 100% | 1 |
+| plain + bina guided + bina retry | 100% | 0 |
+| Qwen (vision server, 8K context), guided / bina guided, retry / bina | 100% | 0-1 |
+| **LLM server down** (`--url` band port) | 47.3% (sirf regex) | 3 × 10, sab `fallback` |
+
+Kya matlab:
+1. **Ye 10 documents saaf digital PDFs hain, aur dono models ke liye aasaan.** Retry ka fayda is data pe
+   model-error theek karne mein nahi dikha. Retry/feedback ke saare raaste `tests/test_extraction.py` mein fake
+   LLM se proven hain (invalid JSON, schema error, misread total, escalation, early stop). Retry ki asli
+   value scanned/OCR documents aur chhote models pe dikhegi: agla test wahi.
+2. **Business rules ne kaam kiya:** inv07 har setting mein pakda gaya. "Valid JSON" ≠ "sahi data".
+3. **Fallback:** server down pe API toot-ti nahi. Har document `fallback` + 4 core fields (40/40) ke saath
+   aata hai. Regex bhi inhi documents pe tune kiya (pehle 62%: layout spacing, "Dated", buyer GSTIN pehle).
+
+### Step 5: API + monitoring
+
+- `POST /extract` (multipart PDF, `doc_type=invoice`) aur `POST /documents/{id}/extract` (pehle upload kiya
+  document; dusre workspace ka → 404). Hamesha 200 + `status`: extraction ka "fail" bhi ek valid jawab hai.
+- Metrics: `rag_extractions_total{doc_type,status}`, `rag_extraction_attempts`, `rag_extraction_duration_seconds`.
+  Grafana mein 2 naye panels; alert `RagExtractionFallbacks` (15 min mein koi fallback/failed = LLM server dekho).
+
+### Interview talking points (Task 4)
+
+- **"LLM se reliable JSON kaise?"** Teen layers: (1) guided decoding (`response_format: json_schema`):
+  syntax pakka; (2) Pydantic: types/formats, `extra="forbid"`; (3) business rules: meaning (arithmetic).
+  Fail pe exact errors ke saath retry, aakhri attempt pe zyada reasoning, phir deterministic fallback.
+- **"Validation fail aur document galat, farak kaise?"** Feedback ke baad model wahi value de = wo document
+  se sahi padh raha hai → `needs_review`, retry band. Printed value kabhi "theek" nahi karte.
+- **"Accuracy kaise naapi?"** Field-level, rules pehle se tay, null-vs-value hallucination galat gina, aur
+  manual review. 100% pe ruka nahi: set aasaan hai, fix same set pe hua, isliye v1 bhi report kiya.
+- **"Tax India Q2"**: same pipeline, alag schema (GST return rows): schema + rules + registry entry.
+
 ## Interview talking points (Mock 1 / Mock 3 Q1)
 
 - **"How do you evaluate RAG?"** Retrieval aur generation ko alag-alag measure karo. Retrieval: golden set pe hit@k aur MRR, jo free aur deterministic hain. Generation: LLM-as-judge se faithfulness (claim by claim, context ke against) aur answer relevance. Baseline numbers: hit@5 1.0, MRR 0.923, faithfulness 0.978. Chunk size 1000 se 300 karne pe MRR 0.923 se 1.0 ho gaya. Is tarah har change ka number se faisla hota hai. Judge pe pura bharosa mat karo: spot-check karo aur alag model se judge karwao.
@@ -575,10 +729,13 @@ hai aur search apna hi lautata hai. Collection naam encoding injective hai (`a-b
 - **"Chunk size kaise choose kiya?"** 1000/150 baseline hai. Ise evaluation set (recall@k) se tune karte hain, andaaze se nahi.
 - **"SSE vs WebSocket?"** Token streaming one-way hoti hai, isliye SSE simple hai: plain HTTP, proxies ke saath chalta hai, aur browser `EventSource` se auto-reconnect milta hai.
 
-## Next steps (Task 4+)
+## Next steps (Task 5+)
 
 Bada/real corpus + golden set (hard set bhi chhota hai: 40 sawaal), "unanswerable" sawaal golden set mein,
 alag judge model, re-ranker latency CPU free hone pe dobara naapna / GPU, Milvus server pe tenancy benchmark
 aur BM25 stats test dobara, JWT ke liye asli IdP (OIDC/JWKS, RS256), roles (viewer vs editor),
 external queue (Redis + Arq/Celery) aur multi-process workers, Docker Compose with standalone Milvus + Postgres,
 rate limiting per API key, key rotation/listing endpoints.
+Task 4 se: scanned/photo invoices (OCR ya vision model, jo GPU server pe hai) jahan retry ki asli value
+dikhegi, held-out invoice set (asli vendors ke), resume/report schemas, extraction ko ingestion job mein jodna
+(upload pe auto-extract, result SQLite mein).

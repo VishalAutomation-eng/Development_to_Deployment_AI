@@ -47,8 +47,24 @@ INGESTION_DURATION = Histogram(
 )
 INGESTED_CHUNKS = Counter("rag_ingested_chunks_total", "Total chunks indexed")
 
+EXTRACTIONS = Counter(
+    "rag_extractions_total",
+    "Task 4: structured extraction results",
+    ["doc_type", "status"],  # ok | ok_after_retry | needs_review | fallback | failed
+)
+EXTRACTION_ATTEMPTS = Histogram(
+    "rag_extraction_attempts", "LLM attempts per extraction (1 = first try worked)",
+    buckets=(1, 2, 3, 4, 5),
+)
+EXTRACTION_DURATION = Histogram(
+    "rag_extraction_duration_seconds", "PDF text + LLM extraction (+ retries) time",
+    buckets=(0.5, 1, 2, 5, 10, 20, 30, 60, 120),
+)
+
 # Labels pehle se bana do: series 0 se shuru ho, warna rate()/alerts ko pehla event aane tak data hi nahi milta
 for _o in ("ok", "no_context", "error", "client_disconnected"):
     CHAT_REQUESTS.labels(_o)
 for _s in ("completed", "failed"):
     INGESTION_JOBS.labels(_s)
+for _s in ("ok", "ok_after_retry", "needs_review", "fallback", "failed"):
+    EXTRACTIONS.labels("invoice", _s)

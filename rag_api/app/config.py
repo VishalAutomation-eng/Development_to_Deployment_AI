@@ -76,6 +76,11 @@ class Settings(BaseSettings):
                               validation_alias=AliasChoices("RAG_OLLAMA_MODEL", "ollama_model", "OLLAMA_MODEL"))
     ollama_reasoning_effort: str = "low"   # gpt-oss reasoning: low | medium | high
 
+    # --- Structured extraction (Task 4) ---
+    # LLM = upar wala self-hosted server (ollama_url). URL na ho / llm_provider=extractive -> sirf regex fallback.
+    extraction_max_attempts: int = 3     # 1 + 2 retries (aakhri attempt "medium" reasoning effort)
+    extraction_guided: bool = True       # vLLM guided decoding (response_format json_schema)
+
     # --- Background ingestion ---
     ingestion_workers: int = 2
     max_upload_mb: int = 25

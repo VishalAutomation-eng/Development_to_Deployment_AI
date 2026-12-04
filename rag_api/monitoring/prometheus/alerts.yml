@@ -57,6 +57,14 @@ groups:
           summary: "PDF ingestion fail hui"
           description: "GET /documents?status=failed se error message dekho."
 
+      - alert: RagExtractionFallbacks
+        # Task 4: LLM se valid JSON nahi mila, sirf regex fallback chala. Aksar LLM server down/slow.
+        expr: increase(rag_extractions_total{status=~"fallback|failed"}[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Extraction LLM fallback par chal raha hai"
+          description: "{{ $value | humanize }} extractions 15 min mein fallback/failed. LLM server (ollama_url) aur API logs dekho."
+
   - name: containers
     rules:
       - alert: ContainerNearMemoryLimit
