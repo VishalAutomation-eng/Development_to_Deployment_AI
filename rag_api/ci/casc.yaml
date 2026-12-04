@@ -37,6 +37,15 @@ jobs:
   - script: >
       pipelineJob('rag-api') {
         description('RAG API: build -> test -> push -> deploy -> smoke test (rollback on failure)')
+        // Polling yahan bhi: Jenkins restart pe JCasC job dobara banata hai aur Jenkinsfile ka
+        // triggers{} block tab tak mit jaata hai jab tak ek build na chale (chicken-and-egg).
+        properties {
+          pipelineTriggers {
+            triggers {
+              pollSCM { scmpoll_spec('H/2 * * * *') }
+            }
+          }
+        }
         definition {
           cpsScm {
             scm {
