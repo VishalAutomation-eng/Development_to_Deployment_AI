@@ -1,4 +1,4 @@
-# RAG API (Task 1 to Task 5)
+# RAG API (Task 1 to Task 6)
 
 FastAPI + Milvus Lite + fastembed + Claude. PDF upload karo, background mein index hota hai,
 aur `/chat` pe SSE se streaming answer milta hai. Har workspace ka data alag rehta hai.
@@ -15,6 +15,8 @@ aur `/chat` pe SSE se streaming answer milta hai. Har workspace ka data alag reh
   report -> **human approval pause** -> final. Guardrails (steps, token budget, timeout, revisions), aur search
   tool ek **MCP server** (`rag-search`) jise MCP client (agent khud, ya Claude Code) use karta hai.
   [Neeche Task 5 section](#task-5-langgraph-agent--mcp) dekho.
+- **Task 6:** QLoRA fine-tune (Qwen2.5-1.5B, Colab T4) on invoice → JSON; base + prompt vs fine-tuned on the same
+  test set. [Neeche Task 6 section](#task-6-qlora-fine-tune-invoice--json) dekho.
 - **Extra (hardening):** API key auth, SQLite mein persistent jobs + restart recovery, document list/delete,
   duplicate detection. Yeh Task 2 ka spec aane se pehle bana tha, aur [alag section](#extra-hardening-auth-persistent-jobs-document-management) mein hai.
 
@@ -43,7 +45,7 @@ python scripts/bulk_upload.py data/sample_pdfs/engineering --api-key $ENG
 python scripts/bulk_upload.py data/sample_pdfs/hr          --api-key $HR
 
 python scripts/chat_client.py "How many days of annual leave do I get?" --api-key $HR
-pytest -q                                    # 75 tests, offline (servers call nahi karte)
+pytest -q                                    # 80 tests, offline (servers call nahi karte)
 python eval.py                               # Task 2: score table
 ```
 
@@ -92,12 +94,15 @@ rag_api/
 │                            [Task 3] eval_compare.py (before/after table), bench_tenancy.py,
 │                            [Task 4] generate_invoices.py, eval_extraction.py,
 │                            [Task 5] mcp_client_demo.py, agent_demo.py
+├── finetune/                [Task 6] make_dataset.py, train_qlora.py, evaluate.py, compare.py,
+│                            reference_gptoss.py, qlora_invoice_colab.ipynb (Colab pe chalao)
 ├── tests/                   end-to-end, chunker, [Task 3] test_isolation.py, test_retrieval.py,
 │                            [Task 4] test_extraction.py, [Task 5] test_agent.py
 └── data/                    uploads/, milvus_rag.db, rag_meta.db (git ignored)
     └── eval/golden_set.jsonl       [Task 2] 50 Q&A + source (results/ git ignored)
         eval/golden_set_hard.jsonl  [Task 3] 40 mushkil sawaal: paraphrase + exact identifiers
         extraction/invoices/        [Task 4] 10 invoice PDFs + labels.json (ground truth)
+        finetune/*.jsonl            [Task 6] train 400 / val 40 / test_synth 40 / test_real 10
 ```
 
 ---
@@ -873,6 +878,64 @@ Tests mein yahi poora raasta in-process chalta hai (`mcp.Client(server)` + `http
 - **"Kya galat ho sakta hai?"** Planner galat tukde kare (eval set nahi); draft ki summary unsupported claim
   kare (dekha); in-process checkpointer single-process (production: Postgres checkpointer); revise loop cost.
 
+## Task 6: QLoRA fine-tune (invoice → JSON)
+
+**Status:** pipeline ready aur CPU pe smoke-tested; asli training Colab T4 pe (is machine pe GPU nahi hai).
+Results neeche bharne hain: `finetune/qlora_invoice_colab.ipynb` chalao → `task6_results.zip`.
+
+### Setup
+
+| Item | Value |
+|---|---|
+| Task | Task 4 wala: invoice PDF text (layout mode) → fixed JSON (`Invoice` schema) |
+| Base model | `Qwen/Qwen2.5-1.5B-Instruct` (0.5B option notebook mein) |
+| Method | QLoRA: base 4-bit NF4 (frozen) + LoRA rank 16, alpha 32, dropout 0.05, all linear layers |
+| Training data | 400 synthetic invoices (`finetune/make_dataset.py`): 4 layout families, INR/USD/EUR/GBP, Indian/Western/European number formats, 6 date formats, GST/IGST/VAT/sales tax, discounts, advance + balance due, buyer GSTIN printed (role trap), receipts |
+| Training | 3 epochs, lr 2e-4 cosine, effective batch 16, max 2048 tokens; loss **sirf JSON answer** pe (prompt masked) |
+| Prompts | base = Task 4 production prompt (rules + full JSON schema, ~3× lamba); fine-tuned = chhota prompt (sirf key list) |
+| Decoding | greedy, single attempt, no retry, no guided JSON: model ki apni kaabiliyat |
+| Scoring | Task 4 ka `score_invoice` (field-level, rules pehle se tay) + schema + business rules |
+
+**Test sets (dono training mein nahi):**
+- `test_real` (10): Task 4 ke haath se bane invoices. Inke **layouts training mein kabhi nahi aaye**: asli generalisation test.
+- `test_synth` (40): training wala generator, alag seed: in-distribution.
+- Khaali output bhi null fields pe "sahi" ginta hai: field accuracy ka floor 13.6% (real) / 19.1% (synth).
+
+### Results
+
+| Model | Prompt | test_real fields | test_real docs fully correct | test_synth fields | test_synth docs fully correct | s/doc |
+|---|---|---|---|---|---|---|
+| gpt-oss:120b (production, reference) | Task 4 + guided JSON | 100% | 10/10 | 100% | 40/40 | ~4.9 (API) |
+| Qwen2.5-1.5B base | Task 4 prompt | _pending (Colab)_ | | | | |
+| Qwen2.5-1.5B base | short prompt (ablation) | _pending_ | | | | |
+| Qwen2.5-1.5B + LoRA | short prompt | _pending_ | | | | |
+
+Training run (dataset size, rank, epochs, training time, GPU, loss): _pending_ (`train_report.json`).
+
+### Data ke bugs jo reference run ne pakde
+
+gpt-oss:120b ko pehle synthetic test pe chalaya (sirf "reference" ke liye), aur usne **generator ke bugs** pakde:
+1. 41/174 non-INR training invoices pe currency chhapi hi nahi thi (aur "Head Office: Mumbai" USD invoice pe):
+   label USD, document se tay hi nahi ho sakta. Model ne INR kaha = label galat tha, model nahi.
+   Fix: non-INR pe currency hamesha chhapo, shehar region ke hisaab se. (test: `test_non_inr_documents_print_their_currency`)
+2. US date `02/11/2026`: Feb 11 ya Nov 2, document se tay nahi. Fix: MM/DD sirf jab din > 12.
+
+Iske baad reference 100% / 100%. Seekh: **eval labels ko ek strong model se cross-check karo**: uski
+"galtiyan" aksar label ke bugs hoti hain. Ye bugs fine-tuning data mein reh jaate to model ko andaaza lagana sikhate.
+
+### Run
+
+```bash
+python finetune/make_dataset.py                      # data/finetune/*.jsonl (committed)
+python finetune/reference_gptoss.py                  # production model, same test set (yahin chalta hai)
+# Colab (T4): finetune/qlora_invoice_colab.ipynb -> base eval, train, fine-tuned eval, compare, zip
+python finetune/compare.py base base-shortprompt finetuned gpt-oss-120b
+```
+
+CPU smoke test (code path only, tiny random Qwen2): `train_qlora.py --no-4bit --limit 8 --max-steps 2` aur
+`evaluate.py --no-4bit`: transformers **5.x** pe chalaya. Usne pakda ki 5.x mein `warmup_ratio` aur
+`evaluation_strategy` hat gaye; script ab installed version ke naam khud chunti hai (Colab ka version pehle se pata nahi).
+
 ## Interview talking points (Mock 1 / Mock 3 Q1)
 
 - **"How do you evaluate RAG?"** Retrieval aur generation ko alag-alag measure karo. Retrieval: golden set pe hit@k aur MRR, jo free aur deterministic hain. Generation: LLM-as-judge se faithfulness (claim by claim, context ke against) aur answer relevance. Baseline numbers: hit@5 1.0, MRR 0.923, faithfulness 0.978. Chunk size 1000 se 300 karne pe MRR 0.923 se 1.0 ho gaya. Is tarah har change ka number se faisla hota hai. Judge pe pura bharosa mat karo: spot-check karo aur alag model se judge karwao.
@@ -885,7 +948,7 @@ Tests mein yahi poora raasta in-process chalta hai (`mcp.Client(server)` + `http
 - **"Chunk size kaise choose kiya?"** 1000/150 baseline hai. Ise evaluation set (recall@k) se tune karte hain, andaaze se nahi.
 - **"SSE vs WebSocket?"** Token streaming one-way hoti hai, isliye SSE simple hai: plain HTTP, proxies ke saath chalta hai, aur browser `EventSource` se auto-reconnect milta hai.
 
-## Next steps (Task 6+)
+## Next steps (Task 7+)
 
 Bada/real corpus + golden set (hard set bhi chhota hai: 40 sawaal), "unanswerable" sawaal golden set mein,
 alag judge model, re-ranker latency CPU free hone pe dobara naapna / GPU, Milvus server pe tenancy benchmark

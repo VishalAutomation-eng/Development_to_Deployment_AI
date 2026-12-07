@@ -17,3 +17,6 @@ data/eval/.index/
 data/eval/results/
 data/extraction/results/
 data/agent_checkpoints.db*
+# Task 6 fine-tuning: Colab pe chalta hai, API image ko iski zaroorat nahi
+finetune/
+data/finetune/
