@@ -1,4 +1,4 @@
-# RAG API (Task 1 + Task 2 + Task 3 + Task 4)
+# RAG API (Task 1 to Task 5)
 
 FastAPI + Milvus Lite + fastembed + Claude. PDF upload karo, background mein index hota hai,
 aur `/chat` pe SSE se streaming answer milta hai. Har workspace ka data alag rehta hai.
@@ -11,6 +11,10 @@ aur `/chat` pe SSE se streaming answer milta hai. Har workspace ka data alag reh
   aur isolation tests. [Neeche Task 3 section](#task-3-better-retrieval--real-isolation) dekho.
 - **Task 4:** structured extraction: invoice PDF -> Pydantic JSON, validation fail pe error ke saath retry,
   aakhri fallback regex. 10 invoices pe field-level accuracy. [Neeche Task 4 section](#task-4-structured-extraction-invoices) dekho.
+- **Task 5:** LangGraph research agent: multi-part sawaal -> sub-questions -> parallel retrieve -> combined
+  report -> **human approval pause** -> final. Guardrails (steps, token budget, timeout, revisions), aur search
+  tool ek **MCP server** (`rag-search`) jise MCP client (agent khud, ya Claude Code) use karta hai.
+  [Neeche Task 5 section](#task-5-langgraph-agent--mcp) dekho.
 - **Extra (hardening):** API key auth, SQLite mein persistent jobs + restart recovery, document list/delete,
   duplicate detection. Yeh Task 2 ka spec aane se pehle bana tha, aur [alag section](#extra-hardening-auth-persistent-jobs-document-management) mein hai.
 
@@ -39,7 +43,7 @@ python scripts/bulk_upload.py data/sample_pdfs/engineering --api-key $ENG
 python scripts/bulk_upload.py data/sample_pdfs/hr          --api-key $HR
 
 python scripts/chat_client.py "How many days of annual leave do I get?" --api-key $HR
-pytest -q                                    # 56 tests, offline (servers call nahi karte)
+pytest -q                                    # 75 tests, offline (servers call nahi karte)
 python eval.py                               # Task 2: score table
 ```
 
@@ -72,7 +76,10 @@ rag_api/
 │   ├── retrieval.py         [Task 3] pipeline: hybrid search -> re-rank (chat + eval dono yahi use karte)
 │   ├── extraction/          [Task 4] schemas.py (Invoice + business rules), extractor.py (retry loop),
 │   │                        client.py (guided JSON), fallback.py (regex), pdftext.py (layout text)
-│   ├── metrics.py           Prometheus metrics (chat, ingestion, retrieval stages, extraction)
+│   ├── agent/               [Task 5] graph.py (LangGraph: nodes + guardrails), runner.py (start / decide /
+│   │                        timeout / ownership), tools.py (search: in-process ya MCP client)
+│   ├── mcp_server.py        [Task 5] `rag-search` MCP server (search_documents, list_documents)
+│   ├── metrics.py           Prometheus metrics (chat, ingestion, retrieval stages, extraction, agent)
 │   ├── jobs.py              IngestionQueue (async worker pool, restart recovery)
 │   ├── db.py                SQLite: workspaces, api_keys, documents/jobs, users, memberships
 │   ├── auth.py              API key -> workspace, ya JWT + X-Workspace-ID + membership check
@@ -83,9 +90,10 @@ rag_api/
 ├── eval.py                  [Task 2] ek command: index -> retrieve -> answer -> judge -> table
 ├── scripts/                 sample PDFs, bulk upload, SSE chat client, create_api_key,
 │                            [Task 3] eval_compare.py (before/after table), bench_tenancy.py,
-│                            [Task 4] generate_invoices.py, eval_extraction.py
+│                            [Task 4] generate_invoices.py, eval_extraction.py,
+│                            [Task 5] mcp_client_demo.py, agent_demo.py
 ├── tests/                   end-to-end, chunker, [Task 3] test_isolation.py, test_retrieval.py,
-│                            [Task 4] test_extraction.py
+│                            [Task 4] test_extraction.py, [Task 5] test_agent.py
 └── data/                    uploads/, milvus_rag.db, rag_meta.db (git ignored)
     └── eval/golden_set.jsonl       [Task 2] 50 Q&A + source (results/ git ignored)
         eval/golden_set_hard.jsonl  [Task 3] 40 mushkil sawaal: paraphrase + exact identifiers
@@ -717,6 +725,154 @@ Kya matlab:
   manual review. 100% pe ruka nahi: set aasaan hai, fix same set pe hua, isliye v1 bhi report kiya.
 - **"Tax India Q2"**: same pipeline, alag schema (GST return rows): schema + rules + registry entry.
 
+## Task 5: LangGraph agent + MCP
+
+**Done when:** ek multi-part sawaal pe poora graph chalta hai, approval pause ke saath. ✅
+Asli LLM (gpt-oss:120b) ke saath: 3-part sawaal → 3 sub-questions → 3 parallel searches (MCP ke through) →
+combined report → **pause** → revise (feedback) → phir pause → approve → final report. ~6 s, 4.4K tokens.
+
+### Step 1: Graph (`app/agent/graph.py`)
+
+```
+START → plan ──Send × N (parallel)──> retrieve ──> draft ──> ⏸ approval ──approve──> finalize → END
+                                                     ^           │
+                                                     └─ revise ──┤
+                                                    stop ← reject / guardrail
+```
+
+| Node | Kya karta hai | Fail ho to |
+|---|---|---|
+| `plan` | LLM sawaal ko ≤4 self-contained sub-questions mein todta hai (guided JSON + Pydantic `Plan`) | poora sawaal hi ek sub-question (note ke saath) |
+| `retrieve` | har sub-question ka search, `Send` fan-out = ek superstep mein **parallel** | sirf wahi finding mein error, baaki chalte hain |
+| `draft` | saare sources global `[n]` numbering (dedupe) → ek report, har sub-question ka `## ` section | extractive draft (top passages + citations) |
+| `approval` | **insaan**: approve / revise (+feedback) / reject | - |
+| `finalize` | jo approve hua **wahi** final + sirf cite hue sources ki list. Koi naya LLM call nahi | - |
+
+State `TypedDict` hai; parallel nodes `findings` mein `operator.add` reducer se jodte hain. `tokens_used`,
+`steps`, `notes`, `reviews` bhi reducers (har node apna hissa jodta hai). Workspace state mein server set karta
+hai (auth se), user kabhi nahi.
+
+**Draft format check (Task 4 jaisa):** live run mein gpt-oss ne kabhi sections chhod diye aur apna citation
+format `【5†L1-L3】` diya. Ab: native format → `[n]` normalize; check: citations hain, koi `[n]` jo exist nahi
+karta (gadha hua) nahi, har sub-question ka section; fail → errors ke saath **1 retry** (budget ho to).
+3 parallel live runs mein se 1 ko retry chahiye tha, retry ne theek kiya.
+
+### Step 2: Human approval pause + checkpointer
+
+- Graph `interrupt_before=["approval"]` pe rukta hai. State **SQLite checkpointer** (`AsyncSqliteSaver`,
+  `data/agent_checkpoints.db`, Docker mein `/data` volume) mein har superstep ke baad save. Run id = `thread_id`.
+- Decision: `aupdate_state({"decision": ...})` phir `ainvoke(None)` → graph wahin se aage. Revise →
+  draft node feedback + pichla draft leke naya draft → **phir pause**.
+- **Kyun dynamic `interrupt()` nahi?** Python 3.10 (hamara venv + Docker image) pe async nodes ke andar
+  `interrupt()` "outside of a runnable context" deta hai (contextvars 3.11 se pehle async tasks mein propagate
+  nahi hote). Prototype mein pakda. Static breakpoint + `update_state` documented pattern hai aur 3.10 pe chalta hai.
+- **Restart test (live):** run pause pe, API process restart, `GET` → `awaiting_approval`, approve → final. ✅
+- SQLite `agent_runs` table: ownership (doosre workspace ka run = 404) aur woh status jo graph state mein
+  nahi likh sakte (`timed_out` / `failed`: graph beech mein cancel hua). Ek run pe ek waqt ek decide (lock);
+  dobara decide / timed-out run approve → **409**.
+
+```bash
+curl -X POST localhost:8088/agent/runs -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+     -d '{"question": "How does Docker keep data when a container is deleted, and how should background jobs report status?"}'
+# -> {"run_id": "...", "status": "awaiting_approval", "draft": "...", "next_actions": ["approve","revise","reject"], "usage": {...}}
+curl -X POST localhost:8088/agent/runs/$RUN/decision -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+     -d '{"action": "revise", "feedback": "Only state what the sources support."}'      # -> naya draft, phir pause
+curl -X POST localhost:8088/agent/runs/$RUN/decision ... -d '{"action": "approve"}'   # -> status approved + final_report
+```
+
+### Step 3: Guardrails
+
+| Guardrail | Kaise | Default (`RAG_AGENT_*`) | Live / test |
+|---|---|---|---|
+| Max steps | `state.steps` (poore run ke node executions, resume ke baad bhi). Revise loop ka hard stop. LangGraph `recursion_limit` = per-invocation backstop | 20 | test: 2nd revise → `stopped`, `guardrail=max_steps` |
+| Max revisions | insaan kitni baar revise; limit pe `next_actions` se `revise` hat jaata hai | 2 | test: `stopped`, `guardrail=max_revisions` |
+| Token budget | har reply ka `usage.total_tokens` jodo. Call se pehle: **budget − ab tak − prompt ka andaaza = max_tokens**. < 500 bache → LLM skip, degraded path | 40 000 | live budget 2000: plan chala (276), draft extractive, `guardrail=token_budget` |
+| Timeout | har segment `asyncio.wait_for` (insaan ka sochne ka time count nahi). LLM HTTP ka apna timeout | 180 s | live 2 s: planner ke baad `timed_out` |
+| Sub-questions / top_k | planner output cap, har search ka top_k | 4 / 4 | test: 6 → 3 capped (note) |
+
+**Bug jo live demo ne pakda:** pehle max_tokens = "bacha budget" tha. Par max_tokens sirf OUTPUT gin'ta hai,
+prompt bhi budget khata hai → prompt jitna overshoot. Ab prompt ka andaaza (chars/4) pehle ghataate hain.
+
+Har degradation `notes` mein (insaan ko dikhta hai): "draft: token budget exhausted, extractive draft",
+"planner: invalid output, question used as-is", "draft: format check failed, fixed by 1 retry".
+
+### Step 4: Search tool as MCP server (`app/mcp_server.py`)
+
+MCP = tools ka standard plug: server ek baar, koi bhi client (Claude Code, Claude Desktop, IDEs, hamara agent).
+
+- **Design:** MCP server RAG API ke upar patli layer hai (`POST /search`, naya endpoint: wahi hybrid + rerank
+  retrieval, bina LLM). Seedha Milvus nahi: auth + workspace isolation ek jagah (API) rehte hain. Server ke paas
+  ek workspace ki API key hai; tool argument se workspace badal nahi sakte.
+- Tools: `search_documents(query, top_k 1..20)` aur `list_documents()`. Pydantic return types → MCP
+  **structured output** (+ JSON schema). `read_only_hint=True`. Galat `top_k` → schema validation error.
+- Errors: mcp 2.x anjaan exceptions ka text client se chhupata hai (leak na ho). Jo dikhana hai (401, API down)
+  woh `ToolError`.
+- Transport: stdio (default, clients subprocess chalate hain) ya `--http` (streamable HTTP).
+- (Library note: mcp **2.x** mein `FastMCP` ka naam `MCPServer` hai, `mcp.server.mcpserver`; `Client` ek hi
+  class jo stdio / URL / in-process server teeno se judta hai.)
+
+```bash
+# MCP client demo: server ko subprocess (stdio) ki tarah chalata hai, tools list + call
+RAG_API_KEY=rag_... python scripts/mcp_client_demo.py "where does FastAPI serve docs"
+
+# Agent = MCP client: retrieve node search MCP ke through karta hai; terminal mein approval
+RAG_API_KEY=rag_... python scripts/agent_demo.py "Why is Milvus Lite good for prototyping, how many dimensions \
+  do BGE-small embeddings have, and where does FastAPI serve its API docs?" --decide "revise:Add a takeaway" approve
+#   --token-budget 2000 / --timeout 2  -> guardrails live dekho
+
+# Claude Code mein (aapka MCP client):
+claude mcp add rag-search -e RAG_API_URL=http://localhost:8088 -e RAG_API_KEY=rag_... \
+  -- $PWD/.venv/bin/python -m app.mcp_server
+```
+
+Flow: `agent_demo.py → LangGraph retrieve → MCPSearch → (stdio JSON-RPC) → app.mcp_server → (HTTP) → /search`.
+Tests mein yahi poora raasta in-process chalta hai (`mcp.Client(server)` + `httpx.ASGITransport(app)`).
+
+### Step 5: Live results (engineering workspace, 13 PDFs, gpt-oss:120b)
+
+| Run | Result |
+|---|---|
+| 3-part sawaal, via MCP | 3 sub-questions, 4 sources each, draft 4.1 s / 2.2K tokens → pause; revise ("takeaway line") 1.6 s → pause; approve → final (cited sources only) |
+| token budget 2000 | plan 276 tokens, draft extractive, `GUARDRAIL: token_budget` |
+| timeout 2 s | `timed_out` after planner |
+| 3 parallel runs via `/agent/runs` | sab `awaiting_approval`; 1 ko format retry chahiye tha (fixed) |
+| restart beech mein | paused run restart ke baad approve hua |
+| double approve | 409 |
+
+**Imaandar findings:**
+- Ek draft ki **summary** mein Docker volumes ka daava tha jo kisi source mein nahi (model ki general
+  knowledge), jabki usi draft ka Docker section sahi bola "sources mein nahi hai". Format check citations hone ka
+  check karta hai, har vaakya ki faithfulness nahi. Isi liye approval node: reviewer ne revise kiya; model ne
+  disclaimer joda par daava poora nahi hataya. Agla step: Task 2 ka faithfulness judge draft pe chalana aur
+  score approval screen pe dikhana.
+- Evaluation chhoti hai (manual runs, ek corpus). Planner quality ka golden set (multi-part sawaal → expected
+  sub-questions) abhi nahi hai.
+
+### Step 6: API + monitoring
+
+- `POST /search`, `POST /agent/runs`, `GET /agent/runs`, `GET /agent/runs/{id}`, `POST /agent/runs/{id}/decision`.
+  Sab workspace-scoped; run id 32-hex pattern.
+- Metrics: `rag_agent_runs_total{status}`, `rag_agent_node_duration_seconds{node}`, `rag_agent_tokens_total{node}`.
+  Grafana: 3 naye panels (runs by status, node p95, tokens/min). Alert `RagAgentRunsFailing`
+  (15 min mein `timed_out|failed`).
+- 19 naye tests (`tests/test_agent.py`): poora graph + pause, revise, reject, ownership/409, har guardrail,
+  planner cap/fallback, format retry, failed search, no-LLM, restart (SQLite checkpointer), `/search`, API flow,
+  MCP server (tools, structured output, bad key), aur agent → MCP client → MCP server → API → retrieval.
+
+### Interview talking points (Task 5 / Mock 4)
+
+- **"Agent kyun, simple chain kyun nahi?"** Fixed chain ek retrieve karta hai; multi-part sawaal mein har hissa
+  alag documents mein hai. Graph: plan → har hisse ka retrieve (parallel) → combine. Graph explicit hai: koi
+  "LLM khud tools chune, loop kare" wala open-ended ReAct nahi, isliye har path testable aur bounded hai.
+- **"Human-in-the-loop kaise?"** Checkpointer + breakpoint: state disk pe, process restart ke baad bhi resume.
+  Jo approve hua wahi final (approve ke baad koi LLM call nahi). Decisions ka audit trail (`reviews`).
+- **"Guardrails?"** Steps (loop), token budget (cost; prompt bhi gino, max_tokens output-only hai), timeout
+  (latency), revisions. Guardrail lage to crash nahi: degraded path + note, ya explicit `stopped` status.
+- **"MCP kya hai, kyun?"** Tools ka standard protocol (JSON-RPC; stdio / HTTP). Ek server, sab clients. Humne
+  server ko API ke upar rakha taaki auth/tenancy dobara na likhni pade; server ke paas workspace key hai.
+- **"Kya galat ho sakta hai?"** Planner galat tukde kare (eval set nahi); draft ki summary unsupported claim
+  kare (dekha); in-process checkpointer single-process (production: Postgres checkpointer); revise loop cost.
+
 ## Interview talking points (Mock 1 / Mock 3 Q1)
 
 - **"How do you evaluate RAG?"** Retrieval aur generation ko alag-alag measure karo. Retrieval: golden set pe hit@k aur MRR, jo free aur deterministic hain. Generation: LLM-as-judge se faithfulness (claim by claim, context ke against) aur answer relevance. Baseline numbers: hit@5 1.0, MRR 0.923, faithfulness 0.978. Chunk size 1000 se 300 karne pe MRR 0.923 se 1.0 ho gaya. Is tarah har change ka number se faisla hota hai. Judge pe pura bharosa mat karo: spot-check karo aur alag model se judge karwao.
@@ -729,7 +885,7 @@ Kya matlab:
 - **"Chunk size kaise choose kiya?"** 1000/150 baseline hai. Ise evaluation set (recall@k) se tune karte hain, andaaze se nahi.
 - **"SSE vs WebSocket?"** Token streaming one-way hoti hai, isliye SSE simple hai: plain HTTP, proxies ke saath chalta hai, aur browser `EventSource` se auto-reconnect milta hai.
 
-## Next steps (Task 5+)
+## Next steps (Task 6+)
 
 Bada/real corpus + golden set (hard set bhi chhota hai: 40 sawaal), "unanswerable" sawaal golden set mein,
 alag judge model, re-ranker latency CPU free hone pe dobara naapna / GPU, Milvus server pe tenancy benchmark
@@ -739,3 +895,6 @@ rate limiting per API key, key rotation/listing endpoints.
 Task 4 se: scanned/photo invoices (OCR ya vision model, jo GPU server pe hai) jahan retry ki asli value
 dikhegi, held-out invoice set (asli vendors ke), resume/report schemas, extraction ko ingestion job mein jodna
 (upload pe auto-extract, result SQLite mein).
+Task 5 se: draft pe faithfulness judge (Task 2 wala) aur score approval screen pe, planner ka golden set
+(multi-part sawaal → expected sub-questions), Postgres checkpointer (multi-process), approval UI / webhook
+notification, MCP server pe OAuth (abhi API key env mein), revise pe sirf naye sub-questions ka re-retrieve.

@@ -5,7 +5,7 @@ karne deta hai (vLLM guided decoding). Ye SYNTAX/structure pakka karta hai, leki
 galat date, buyer ko vendor likhna, ya arithmetic galat hona, sab "valid JSON" ho sakte hain.
 Isliye Pydantic validation + business rules + retry phir bhi zaroori hain.
 """
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import httpx
 
@@ -18,6 +18,11 @@ class StructuredLLM(Protocol):
         ...
 
 
+class Reply(NamedTuple):
+    text: str
+    tokens: int          # prompt + completion (reasoning bhi), server ke `usage` se. Task 5 token budget.
+
+
 class OpenAICompatibleLLM:
     def __init__(self, url: str, model: str, guided: bool = True, max_tokens: int = 6000,
                  timeout: float = 180) -> None:
@@ -28,7 +33,12 @@ class OpenAICompatibleLLM:
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10))
 
     async def complete(self, messages: list[dict], schema: dict | None, effort: str) -> str:
-        body = {"model": self.model, "messages": messages, "max_tokens": self.max_tokens, "temperature": 0}
+        return (await self.chat(messages, schema, effort)).text
+
+    async def chat(self, messages: list[dict], schema: dict | None = None, effort: str = "low",
+                   max_tokens: int | None = None) -> Reply:
+        body = {"model": self.model, "messages": messages, "max_tokens": max_tokens or self.max_tokens,
+                "temperature": 0}
         if self.reasoning:
             body["reasoning_effort"] = effort
         if schema is not None and self.guided:
@@ -36,9 +46,10 @@ class OpenAICompatibleLLM:
                                        "json_schema": {"name": "extraction", "schema": schema}}
         r = await self.http.post(self.url, json=body)
         r.raise_for_status()
-        choice = r.json()["choices"][0]
+        data = r.json()
+        choice = data["choices"][0]
         content = choice["message"].get("content") or ""
         if choice.get("finish_reason") == "length":
             # adha JSON: parse fail hoga aur retry chalega; message mein wajah bhi daal do
             content += "\n[truncated: max_tokens reached]"
-        return content
+        return Reply(content, int((data.get("usage") or {}).get("total_tokens") or 0))

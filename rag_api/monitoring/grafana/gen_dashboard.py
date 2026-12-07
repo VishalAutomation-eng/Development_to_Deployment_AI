@@ -125,6 +125,18 @@ panels += [
        12, 12, "none", h=7, desc="avg attempts > 1 = retries ho rahe hain (model ya prompt kamzor)"),
 ]
 y += 7
+panels += [
+    ts("Agent runs / min by status (Task 5)",
+       [(f'sum by (status) (rate(rag_agent_runs_total[{R}])) * 60', "{{status}}")], 0, 8, "none", stack=True, h=7,
+       desc="awaiting_approval = draft bana, insaan ka intezaar. timed_out / failed / stopped = guardrail ya error."),
+    ts("Agent node latency p95",
+       [(f'histogram_quantile(0.95, sum by (le, node) (rate(rag_agent_node_duration_seconds_bucket[{R}])))', "{{node}}")],
+       8, 8, "s", h=7, desc="plan + draft = LLM calls; retrieve = har sub-question ka search (parallel)"),
+    ts("Agent LLM tokens / min",
+       [(f'sum by (node) (rate(rag_agent_tokens_total[{R}])) * 60', "{{node}}")], 16, 8, "none", stack=True, h=7,
+       desc="Cost proxy. Per-run budget guardrail: RAG_AGENT_TOKEN_BUDGET"),
+]
+y += 7
 
 # ------------------------------------------------------------------ containers
 row("Containers (cAdvisor)")

@@ -822,15 +822,156 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "Agent runs / min by status (Task 5)",
+      "description": "awaiting_approval = draft bana, insaan ka intezaar. timed_out / failed / stopped = guardrail ya error.",
+      "id": 18,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 37
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (rate(rag_agent_runs_total[$__rate_interval])) * 60",
+          "legendFormat": "{{status}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Agent node latency p95",
+      "description": "plan + draft = LLM calls; retrieve = har sub-question ka search (parallel)",
+      "id": 19,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 37
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, node) (rate(rag_agent_node_duration_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "{{node}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Agent LLM tokens / min",
+      "description": "Cost proxy. Per-run budget guardrail: RAG_AGENT_TOKEN_BUDGET",
+      "id": 20,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 37
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (node) (rate(rag_agent_tokens_total[$__rate_interval])) * 60",
+          "legendFormat": "{{node}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
       "type": "row",
       "title": "Containers (cAdvisor)",
-      "id": 18,
+      "id": 21,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 37
+        "y": 44
       },
       "panels": []
     },
@@ -838,7 +979,7 @@
       "type": "timeseries",
       "title": "CPU per container (cores), top 10",
       "description": "Machine ke saare Docker containers. Naam = image, bracket mein container ID (docker ps)",
-      "id": 19,
+      "id": 22,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -847,7 +988,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 38
+        "y": 45
       },
       "targets": [
         {
@@ -885,7 +1026,7 @@
       "type": "timeseries",
       "title": "Memory per container, top 10",
       "description": "",
-      "id": 20,
+      "id": 23,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -894,7 +1035,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 38
+        "y": 45
       },
       "targets": [
         {
@@ -936,13 +1077,13 @@
     {
       "type": "row",
       "title": "Host machine (Node Exporter)",
-      "id": 21,
+      "id": 24,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 46
+        "y": 53
       },
       "panels": []
     },
@@ -950,7 +1091,7 @@
       "type": "timeseries",
       "title": "CPU used %",
       "description": "",
-      "id": 22,
+      "id": 25,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -959,7 +1100,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 47
+        "y": 54
       },
       "targets": [
         {
@@ -997,7 +1138,7 @@
       "type": "timeseries",
       "title": "RAM used %",
       "description": "",
-      "id": 23,
+      "id": 26,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1006,7 +1147,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 47
+        "y": 54
       },
       "targets": [
         {
@@ -1044,7 +1185,7 @@
       "type": "timeseries",
       "title": "Disk used % (/)",
       "description": "",
-      "id": 24,
+      "id": 27,
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1053,7 +1194,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 47
+        "y": 54
       },
       "targets": [
         {
@@ -1090,20 +1231,20 @@
     {
       "type": "row",
       "title": "Logs (Loki)",
-      "id": 25,
+      "id": 28,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 55
+        "y": 62
       },
       "panels": []
     },
     {
       "type": "logs",
       "title": "RAG stack logs (api + nginx)",
-      "id": 26,
+      "id": 29,
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -1112,7 +1253,7 @@
         "h": 12,
         "w": 24,
         "x": 0,
-        "y": 56
+        "y": 63
       },
       "targets": [
         {
@@ -1131,7 +1272,7 @@
     {
       "type": "logs",
       "title": "Errors only (WARNING / ERROR, all containers)",
-      "id": 27,
+      "id": 30,
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -1140,7 +1281,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 68
+        "y": 75
       },
       "targets": [
         {

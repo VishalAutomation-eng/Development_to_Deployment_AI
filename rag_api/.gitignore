@@ -8,3 +8,4 @@ data/rag_meta.db*
 data/eval/.index/
 data/eval/results/
 data/extraction/results/
+data/agent_checkpoints.db*

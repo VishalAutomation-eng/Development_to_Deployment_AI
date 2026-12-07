@@ -15,6 +15,7 @@ def env(tmp_path_factory):
         "RAG_MILVUS_URI": str(tmp / "test_milvus.db"),
         "RAG_SQLITE_PATH": str(tmp / "meta.db"),
         "RAG_UPLOAD_DIR": str(tmp / "uploads"),
+        "RAG_AGENT_CHECKPOINT_PATH": str(tmp / "agent_checkpoints.db"),
         "RAG_ADMIN_TOKEN": ADMIN,
         "RAG_JWT_SECRET": JWT_SECRET,
         "RAG_RETRIEVAL_MODE": "hybrid",    # tests BM25 + RRF path bhi chalate hain

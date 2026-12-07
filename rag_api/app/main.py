@@ -1,4 +1,4 @@
-"""FastAPI app: auth + jobs + documents + hybrid retrieval (Task 3) + structured extraction (Task 4).
+"""FastAPI app: auth + jobs + documents + hybrid retrieval (Task 3) + extraction (Task 4) + agent (Task 5).
 
   POST   /admin/keys                                   (admin) workspace ke liye naya API key
   POST   /admin/users                                  (admin) naya user (JWT login ke liye)
@@ -15,6 +15,11 @@
   POST   /chat                  SSE stream (hybrid search -> re-rank -> LLM)
   POST   /extract               PDF -> structured JSON (Task 4: invoice), retry + fallback
   POST   /documents/{id}/extract  uploaded document se extraction (apne workspace ka hi)
+  POST   /search                sirf retrieval (LLM nahi): MCP server ka search tool (Task 5)
+  POST   /agent/runs            research agent: plan -> retrieve -> draft -> RUKTA hai approval pe
+  GET    /agent/runs            workspace ke runs
+  GET    /agent/runs/{id}       state (draft, sub-questions, usage, guardrail)
+  POST   /agent/runs/{id}/decision   approve | revise (+feedback) | reject -> graph resume
   GET    /health                (public)
 
 Auth: `Bearer rag_...` (API key, ek workspace) YA `Bearer <JWT>` + `X-Workspace-ID` (membership check).
@@ -36,7 +41,10 @@ import anthropic
 from fastapi import (Depends, FastAPI, File, Form, HTTPException, Path, Query, Request, Response,
                      UploadFile, status)
 from fastapi.responses import StreamingResponse
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from prometheus_fastapi_instrumentator import Instrumentator
+
+from .agent import AgentRunner, InProcessSearch, RunConflict, RunView, get_agent_llm
 
 from .auth import Principal, current_principal, current_workspace, issue_token, require_admin
 from .config import get_settings
@@ -51,9 +59,10 @@ from .metrics import (CHAT_DURATION, CHAT_REQUESTS, CHAT_TIME_TO_FIRST_TOKEN, EX
                       EXTRACTION_DURATION, EXTRACTIONS)
 from .reranker import get_reranker
 from .retrieval import retrieve
-from .schemas import (WORKSPACE_PATTERN, ChatRequest, CreateKeyRequest, CreateKeyResponse,
-                      CreateUserRequest, DocumentInfo, HealthResponse, JobInfo, JobStatus,
-                      TokenRequest, TokenResponse, UploadResponse, WhoAmI)
+from .schemas import (WORKSPACE_PATTERN, AgentDecision, AgentRunRequest, ChatRequest, CreateKeyRequest,
+                      CreateKeyResponse, CreateUserRequest, DocumentInfo, HealthResponse, JobInfo,
+                      JobStatus, SearchRequest, SearchResponse, TokenRequest, TokenResponse,
+                      UploadResponse, WhoAmI)
 from .vectorstore import get_vectorstore
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -69,9 +78,13 @@ async def lifespan(app: FastAPI):
     reindexed = await asyncio.to_thread(reindex_missing)
     app.state.queue = IngestionQueue(get_db(), s.ingestion_workers)
     await app.state.queue.start()          # atke hue jobs (aur re-index wale) yahin queue hote hain
-    log.info("ready: embedder=%s retrieval=%s reranker=%s tenancy=%s llm=%s reindex=%d",
-             s.embedding_provider, s.retrieval_mode, s.reranker, s.tenancy, get_llm().mode, reindexed)
-    yield
+    # Task 5: agent checkpoints (paused runs) SQLite file mein -> restart ke baad bhi approve ho sakte hain
+    async with AsyncSqliteSaver.from_conn_string(s.agent_checkpoint_path) as checkpointer:
+        app.state.agent = AgentRunner(get_db(), checkpointer, InProcessSearch(), get_agent_llm())
+        log.info("ready: embedder=%s retrieval=%s reranker=%s tenancy=%s llm=%s agent_llm=%s reindex=%d",
+                 s.embedding_provider, s.retrieval_mode, s.reranker, s.tenancy, get_llm().mode,
+                 "yes" if get_agent_llm() else "offline", reindexed)
+        yield
     await app.state.queue.stop()
 
 
@@ -95,7 +108,7 @@ def reindex_missing() -> int:
     return n
 
 
-app = FastAPI(title="RAG API", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="RAG API", version="0.5.0", lifespan=lifespan)
 
 # Prometheus: har endpoint ka request count / status / latency -> GET /metrics
 # /health ko gin'na nahi (Docker har 30s ping karta hai, graphs mein noise).
@@ -292,6 +305,59 @@ async def extract_document(document_id: str, doc_type: str = Query("invoice", pa
     if not path.exists():
         raise HTTPException(404, "Original file not found")
     return await run_extraction(str(path), doc_type)
+
+
+# ---------------------------------------------------------------- search + agent (Task 5)
+@app.post("/search", response_model=SearchResponse, tags=["agent"])
+async def search(req: SearchRequest, ws: str = Depends(current_workspace)) -> SearchResponse:
+    """Wahi retrieval jo /chat use karta hai (hybrid + rerank), bina LLM ke. MCP tool ka backend."""
+    sources = await asyncio.to_thread(retrieve, ws, req.query, req.top_k)
+    return SearchResponse(query=req.query, results=sources)
+
+
+def agent_runner(request: Request) -> AgentRunner:
+    return request.app.state.agent
+
+
+_RUN_ID = Path(..., pattern=r"^[0-9a-f]{32}$")
+
+
+@app.post("/agent/runs", response_model=RunView, status_code=201, tags=["agent"])
+async def start_agent_run(req: AgentRunRequest, ws: str = Depends(current_workspace),
+                          runner: AgentRunner = Depends(agent_runner)) -> RunView:
+    """Graph approval node pe RUK ke lautata hai: `status=awaiting_approval` + `draft`.
+    Phir POST /agent/runs/{id}/decision. Status `timed_out` / `failed` / `stopped` bhi 201 hi hai:
+    run bana, uska nateeja body mein."""
+    return await runner.start(ws, req.question)
+
+
+@app.get("/agent/runs", tags=["agent"])
+async def list_agent_runs(ws: str = Depends(current_workspace),
+                          runner: AgentRunner = Depends(agent_runner)) -> list[dict]:
+    return runner.list(ws)
+
+
+@app.get("/agent/runs/{run_id}", response_model=RunView, tags=["agent"])
+async def get_agent_run(run_id: str = _RUN_ID, ws: str = Depends(current_workspace),
+                        runner: AgentRunner = Depends(agent_runner)) -> RunView:
+    view = await runner.get(ws, run_id)
+    if view is None:
+        raise HTTPException(404, "Not found")
+    return view
+
+
+@app.post("/agent/runs/{run_id}/decision", response_model=RunView, tags=["agent"])
+async def decide_agent_run(body: AgentDecision, run_id: str = _RUN_ID, ws: str = Depends(current_workspace),
+                           runner: AgentRunner = Depends(agent_runner)) -> RunView:
+    """HUMAN APPROVAL. approve -> final report; revise + feedback -> naya draft, phir se pause;
+    reject -> band. Do baar decide (ya chalte run pe) -> 409."""
+    try:
+        view = await runner.decide(ws, run_id, body.action, body.feedback)
+    except RunConflict as e:
+        raise HTTPException(409, str(e))
+    if view is None:
+        raise HTTPException(404, "Not found")
+    return view
 
 
 # ---------------------------------------------------------------- chat (SSE)

@@ -38,7 +38,8 @@ USER appuser
 # App ke settings ko batao ki data /data mein rakhe (code ke andar /app/data mein nahi)
 ENV RAG_UPLOAD_DIR=/data/uploads \
     RAG_MILVUS_URI=/data/milvus_rag.db \
-    RAG_SQLITE_PATH=/data/rag_meta.db
+    RAG_SQLITE_PATH=/data/rag_meta.db \
+    RAG_AGENT_CHECKPOINT_PATH=/data/agent_checkpoints.db
 
 VOLUME ["/data"]
 EXPOSE 8010

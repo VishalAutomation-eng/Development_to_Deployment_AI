@@ -24,6 +24,7 @@ services:
       RAG_UPLOAD_DIR: /data/uploads
       RAG_MILVUS_URI: /data/milvus_rag.db
       RAG_SQLITE_PATH: /data/rag_meta.db
+      RAG_AGENT_CHECKPOINT_PATH: /data/agent_checkpoints.db   # Task 5: paused agent runs
       # Nginx ke peeche chal rahe hain: client ka asli IP X-Forwarded-For header se lo
       FORWARDED_ALLOW_IPS: "*"
     volumes:

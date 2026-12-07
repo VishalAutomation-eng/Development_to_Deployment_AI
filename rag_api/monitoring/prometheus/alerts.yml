@@ -65,6 +65,14 @@ groups:
           summary: "Extraction LLM fallback par chal raha hai"
           description: "{{ $value | humanize }} extractions 15 min mein fallback/failed. LLM server (ollama_url) aur API logs dekho."
 
+      - alert: RagAgentRunsFailing
+        # Task 5: agent run timeout guardrail pe ruka ya exception. Aksar LLM slow/down.
+        expr: increase(rag_agent_runs_total{status=~"timed_out|failed"}[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Research agent runs timeout/fail ho rahe hain"
+          description: "{{ $value | humanize }} agent runs 15 min mein timed_out/failed. LLM latency, RAG_AGENT_TIMEOUT_S aur API logs dekho."
+
   - name: containers
     rules:
       - alert: ContainerNearMemoryLimit

@@ -81,6 +81,15 @@ class Settings(BaseSettings):
     extraction_max_attempts: int = 3     # 1 + 2 retries (aakhri attempt "medium" reasoning effort)
     extraction_guided: bool = True       # vLLM guided decoding (response_format json_schema)
 
+    # --- Research agent (Task 5, LangGraph) --- guardrails
+    agent_max_sub_questions: int = 4     # planner isse zyada tukde nahi kar sakta
+    agent_top_k: int = 4                 # har sub-question ke liye chunks
+    agent_max_steps: int = 20            # poore run mein node executions (resume ke baad bhi gine jaate hain)
+    agent_max_revisions: int = 2         # human "revise" kitni baar bol sakta hai
+    agent_token_budget: int = 40_000     # LLM tokens (prompt + completion + reasoning), poore run ke
+    agent_timeout_s: float = 180         # ek segment (start -> approval pause, ya resume -> end) ka wall clock
+    agent_checkpoint_path: str = str(BASE_DIR / "data" / "agent_checkpoints.db")  # paused runs restart ke baad bhi
+
     # --- Background ingestion ---
     ingestion_workers: int = 2
     max_upload_mb: int = 25

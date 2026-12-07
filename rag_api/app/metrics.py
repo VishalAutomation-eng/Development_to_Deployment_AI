@@ -61,6 +61,17 @@ EXTRACTION_DURATION = Histogram(
     buckets=(0.5, 1, 2, 5, 10, 20, 30, 60, 120),
 )
 
+AGENT_RUNS = Counter(
+    "rag_agent_runs_total",
+    "Task 5: research agent segments by result (start -> pause, ya decision -> end)",
+    ["status"],  # awaiting_approval | approved | rejected | stopped | timed_out | failed
+)
+AGENT_NODE_DURATION = Histogram(
+    "rag_agent_node_duration_seconds", "LangGraph node ka time", ["node"],
+    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120),
+)
+AGENT_TOKENS = Counter("rag_agent_tokens_total", "Agent LLM tokens (prompt + completion)", ["node"])
+
 # Labels pehle se bana do: series 0 se shuru ho, warna rate()/alerts ko pehla event aane tak data hi nahi milta
 for _o in ("ok", "no_context", "error", "client_disconnected"):
     CHAT_REQUESTS.labels(_o)
@@ -68,3 +79,7 @@ for _s in ("completed", "failed"):
     INGESTION_JOBS.labels(_s)
 for _s in ("ok", "ok_after_retry", "needs_review", "fallback", "failed"):
     EXTRACTIONS.labels("invoice", _s)
+for _s in ("awaiting_approval", "approved", "rejected", "stopped", "timed_out", "failed"):
+    AGENT_RUNS.labels(_s)
+for _n in ("plan", "draft"):
+    AGENT_TOKENS.labels(_n)

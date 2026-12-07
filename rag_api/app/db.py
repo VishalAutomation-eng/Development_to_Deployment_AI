@@ -14,6 +14,12 @@ Task 3 (JWT users):
   Membership JWT ke andar NAHI hai: har request pe DB se check hoti hai, isliye kisi ko workspace se
   hatao to agli request se hi access band (token expire hone ka intezaar nahi).
 
+Task 5 (research agent):
+  agent_runs   (run_id, workspace_id, question, status, error, created_at, updated_at)
+  Graph ka poora state LangGraph checkpointer (alag SQLite file) mein hai; ye table sirf "kis
+  workspace ka run hai" (ownership) aur woh status rakhta hai jo graph state mein nahi likh sakte
+  (timed_out / failed: graph beech mein ruka, checkpoint pichle step pe hai).
+
 Ek document = ek ingestion job, isliye job ki saari fields documents row mein hi hain.
 Milvus mein vectors hain, SQLite mein "kaunsa document kis haal mein hai" — dono ka kaam alag.
 
@@ -74,6 +80,16 @@ CREATE TABLE IF NOT EXISTS memberships (
     created_at   TEXT NOT NULL,
     PRIMARY KEY (user_id, workspace_id)
 );
+CREATE TABLE IF NOT EXISTS agent_runs (
+    run_id       TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    question     TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    error        TEXT,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_ws ON agent_runs(workspace_id, created_at);
 """
 
 DOC_FIELDS = {"status", "stage", "num_pages", "num_chunks", "error"}
@@ -246,6 +262,23 @@ class Database:
         """Restart recovery: jo jobs 'queued' ya 'processing' mein reh gayi thi."""
         return self._all("SELECT * FROM documents WHERE status IN ('queued', 'processing')"
                          " ORDER BY created_at")
+
+    # ------------------------------------------------------------ agent runs (Task 5)
+    def create_run(self, run_id: str, workspace_id: str, question: str) -> None:
+        ts = now_iso()
+        self._exec("INSERT INTO agent_runs VALUES (?, ?, ?, 'running', NULL, ?, ?)",
+                   (run_id, workspace_id, question, ts, ts))
+
+    def update_run(self, run_id: str, status: str, error: str | None = None) -> None:
+        self._exec("UPDATE agent_runs SET status = ?, error = ?, updated_at = ? WHERE run_id = ?",
+                   (status, error, now_iso(), run_id))
+
+    def get_run(self, run_id: str) -> dict | None:
+        return self._one("SELECT * FROM agent_runs WHERE run_id = ?", (run_id,))
+
+    def list_runs(self, workspace_id: str, limit: int = 50) -> list[dict]:
+        return self._all("SELECT * FROM agent_runs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?",
+                         (workspace_id, limit))
 
 
 @lru_cache

@@ -4,6 +4,7 @@ FastAPI inhi se validation karta hai (galat input -> 422) aur /docs (OpenAPI) ge
 """
 from datetime import datetime
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -96,6 +97,28 @@ class Source(BaseModel):
     chunk_index: int
     score: float
     text: str
+
+
+# ---------------------------------------------------------------- Task 5: search tool + agent
+class SearchRequest(BaseModel):
+    """POST /search: sirf retrieval (LLM nahi). MCP server ka `search_documents` tool yahi bulata hai."""
+    query: str = Field(..., min_length=1, max_length=2000)
+    top_k: int = Field(default=5, ge=1, le=20)
+
+
+class SearchResponse(BaseModel):
+    query: str
+    results: list[Source]
+
+
+class AgentRunRequest(BaseModel):
+    question: str = Field(..., min_length=3, max_length=4000,
+                          examples=["What is the refund policy, and how long does shipping take?"])
+
+
+class AgentDecision(BaseModel):
+    action: Literal["approve", "revise", "reject"]
+    feedback: str | None = Field(default=None, max_length=2000, description="revise ke liye: kya badalna hai")
 
 
 class HealthResponse(BaseModel):
